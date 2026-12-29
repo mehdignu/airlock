@@ -17,6 +17,8 @@ use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
 use landlock::{
@@ -351,7 +353,8 @@ fn setup_mount_namespace(spec: &SandboxSpec) -> Result<(), LinuxSandboxError> {
         Some("size=4k,mode=0000"),
     );
 
-    // Mask host IPC sockets & resolvers (SPEC S6, S11).
+    // Mask host IPC sockets, resolvers, and Airlock's own host-only control dir (SPEC S6, S11).
+    let uid = getuid().as_raw();
     let mut mask_paths: Vec<PathBuf> = vec![
         PathBuf::from("/var/run/docker.sock"),
         PathBuf::from("/run/docker.sock"),
@@ -359,6 +362,8 @@ fn setup_mount_namespace(spec: &SandboxSpec) -> Result<(), LinuxSandboxError> {
         PathBuf::from("/run/dbus"),
         PathBuf::from("/var/run/dbus"),
         PathBuf::from("/var/run/nscd"),
+        std::env::temp_dir().join(format!("airlock-control-{uid}")),
+        PathBuf::from(format!("/tmp/airlock-control-{uid}")),
     ];
     if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR") {
         let xdg_path = PathBuf::from(xdg);
@@ -500,12 +505,22 @@ fn bring_up_loopback() -> Result<(), LinuxSandboxError> {
     Ok(())
 }
 
+/// Maximum concurrent TCP connections spliced by the in-namespace loopback bridge
+/// (matches `airlock-proxy`'s connection cap to prevent thread-exhaustion DoS).
+const MAX_BRIDGE_CONNS: usize = 128;
+
 /// In-namespace loopback TCP bridge passing each accepted connection to the host proxy via `SCM_RIGHTS`.
 fn run_in_netns_bridge(listener: TcpListener, bridge_fd: RawFd) {
+    let active = Arc::new(AtomicUsize::new(0));
+
     for accepted in listener.incoming() {
         let Ok(tcp) = accepted else {
             break;
         };
+        if active.load(Ordering::Relaxed) >= MAX_BRIDGE_CONNS {
+            drop(tcp);
+            continue;
+        }
         let _ = tcp.set_nodelay(true);
         let Ok((local_unix, remote_unix)) = socketpair(
             AddressFamily::Unix,
@@ -529,25 +544,40 @@ fn run_in_netns_bridge(listener: TcpListener, bridge_fd: RawFd) {
 
         // SAFETY: `local_unix` is a valid owned SOCK_STREAM Unix fd.
         let unix_stream = unsafe { StdUnixStream::from_raw_fd(local_unix.into_raw_fd()) };
-        spawn_bidirectional_splice(tcp, unix_stream);
+        active.fetch_add(1, Ordering::Relaxed);
+        spawn_bidirectional_splice(tcp, unix_stream, Arc::clone(&active));
     }
 }
 
-fn spawn_bidirectional_splice(tcp: TcpStream, unix: StdUnixStream) {
+struct ActiveBridgeGuard(Arc<AtomicUsize>);
+
+impl Drop for ActiveBridgeGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+fn spawn_bidirectional_splice(tcp: TcpStream, unix: StdUnixStream, active: Arc<AtomicUsize>) {
     let Ok(mut tcp_r) = tcp.try_clone() else {
+        active.fetch_sub(1, Ordering::Relaxed);
         return;
     };
     let mut tcp_w = tcp;
     let Ok(mut unix_r) = unix.try_clone() else {
+        active.fetch_sub(1, Ordering::Relaxed);
         return;
     };
     let mut unix_w = unix;
 
+    let guard = Arc::new(ActiveBridgeGuard(active));
+    let g1 = Arc::clone(&guard);
     thread::spawn(move || {
+        let _g = g1;
         let _ = std::io::copy(&mut tcp_r, &mut unix_w);
         let _ = unix_w.shutdown(std::net::Shutdown::Write);
     });
     thread::spawn(move || {
+        let _g = guard;
         let _ = std::io::copy(&mut unix_r, &mut tcp_w);
         let _ = tcp_w.shutdown(std::net::Shutdown::Write);
     });
