@@ -20,9 +20,9 @@ unsafe_op_in_unsafe_fn = "deny"
 all = { level = "warn", priority = -1 }
 
 [workspace.dependencies]
-airlock-core = { path = "crates/airlock-core" }
-airlock-proxy = { path = "crates/airlock-proxy" }
-airlock-sandbox = { path = "crates/airlock-sandbox" }
+airlock-core = { path = "crates/airlock-core", version = "0.1.0" }
+airlock-proxy = { path = "crates/airlock-proxy", version = "0.1.0" }
+airlock-sandbox = { path = "crates/airlock-sandbox", version = "0.1.0" }
 
 anyhow = "1"
 base64 = "0.22"
