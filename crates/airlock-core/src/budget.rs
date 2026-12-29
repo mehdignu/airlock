@@ -160,7 +160,10 @@ mod tests {
     fn saturating_egress_prevents_overflow_bypass() {
         let mut b = sample_budget();
         b.used_external_egress_bytes = 50;
-        assert!(b.try_consume_egress(EgressClass::External, u64::MAX).is_err());
+        assert!(
+            b.try_consume_egress(EgressClass::External, u64::MAX)
+                .is_err()
+        );
     }
 
     #[test]

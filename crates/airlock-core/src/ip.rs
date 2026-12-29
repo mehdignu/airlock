@@ -173,9 +173,7 @@ mod tests {
     fn allows_public_ips_and_opt_in_private_ips() {
         let default = IpValidationOptions::default();
         assert!(validate_upstream_ip("140.82.121.6".parse().unwrap(), default).is_ok());
-        assert!(
-            validate_upstream_ip("2606:4700:4700::1111".parse().unwrap(), default).is_ok()
-        );
+        assert!(validate_upstream_ip("2606:4700:4700::1111".parse().unwrap(), default).is_ok());
 
         let private_ok = IpValidationOptions {
             allow_private_ip: true,

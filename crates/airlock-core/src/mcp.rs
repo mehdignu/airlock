@@ -8,8 +8,8 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::Deserialize;
+use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
 use thiserror::Error;
 
 use crate::policy::McpRule;
@@ -291,8 +291,8 @@ mod tests {
     #[test]
     fn taint_tool_flips_untrusted_even_on_internal_mcp_host() {
         let body = br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"github.get_issue"}}"#;
-        let out = inspect_mcp_request(body, &sample_rule(), TaintState::PrivateOnly)
-            .expect("valid call");
+        let out =
+            inspect_mcp_request(body, &sample_rule(), TaintState::PrivateOnly).expect("valid call");
         assert_eq!(out.taint_kind, TaintKind::Untrusted);
         assert!(out.denied_reason.is_none());
     }

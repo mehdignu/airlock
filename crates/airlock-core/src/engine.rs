@@ -425,7 +425,9 @@ pub fn evaluate(
             next,
             DenyCode::HostNotAllowed,
             "rules.default_deny",
-            format!("Host '{normalized_host}' path '{canonical_path}' ({method}) is not allowed by policy."),
+            format!(
+                "Host '{normalized_host}' path '{canonical_path}' ({method}) is not allowed by policy."
+            ),
             false,
         );
     };

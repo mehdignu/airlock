@@ -276,7 +276,11 @@ impl ProxyState {
 
     pub fn is_killed(&self) -> bool {
         self.kill_token.is_cancelled()
-            || self.session.lock().unwrap_or_else(|e| e.into_inner()).killed
+            || self
+                .session
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .killed
     }
 
     /// Incrementally consumes streaming egress bytes for an active request or WebSocket (SPEC S10).

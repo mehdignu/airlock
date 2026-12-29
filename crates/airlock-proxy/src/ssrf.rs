@@ -41,21 +41,19 @@ pub async fn resolve_and_connect(
     opts: IpValidationOptions,
     connect_timeout: Duration,
 ) -> Result<(TcpStream, SocketAddr), DialError> {
-    let resolved: Vec<SocketAddr> = tokio::time::timeout(
-        connect_timeout,
-        tokio::net::lookup_host((host, port)),
-    )
-    .await
-    .map_err(|_| DialError::DnsTimeout {
-        host: host.to_string(),
-        port,
-    })?
-    .map_err(|source| DialError::DnsFailed {
-        host: host.to_string(),
-        port,
-        source,
-    })?
-    .collect();
+    let resolved: Vec<SocketAddr> =
+        tokio::time::timeout(connect_timeout, tokio::net::lookup_host((host, port)))
+            .await
+            .map_err(|_| DialError::DnsTimeout {
+                host: host.to_string(),
+                port,
+            })?
+            .map_err(|source| DialError::DnsFailed {
+                host: host.to_string(),
+                port,
+                source,
+            })?
+            .collect();
 
     if resolved.is_empty() {
         return Err(DialError::NoAddresses {

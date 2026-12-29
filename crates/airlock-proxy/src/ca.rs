@@ -52,9 +52,10 @@ impl EphemeralCa {
             KeyUsagePurpose::CrlSign,
             KeyUsagePurpose::DigitalSignature,
         ];
-        params
-            .distinguished_name
-            .push(DnType::CommonName, format!("Airlock Ephemeral CA ({session_id})"));
+        params.distinguished_name.push(
+            DnType::CommonName,
+            format!("Airlock Ephemeral CA ({session_id})"),
+        );
         params
             .distinguished_name
             .push(DnType::OrganizationName, "Airlock Zero-Trust Proxy");
@@ -88,12 +89,12 @@ impl EphemeralCa {
     }
 
     /// Returns a cached or freshly minted TLS `ServerConfig` for `normalized_host`.
-    pub fn server_config_for_host(&self, normalized_host: &str) -> Result<Arc<ServerConfig>, CaError> {
+    pub fn server_config_for_host(
+        &self,
+        normalized_host: &str,
+    ) -> Result<Arc<ServerConfig>, CaError> {
         {
-            let mut cache = self
-                .leaf_cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut cache = self.leaf_cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(cfg) = cache.get(normalized_host) {
                 return Ok(Arc::clone(cfg));
             }
@@ -129,10 +130,7 @@ impl EphemeralCa {
         cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
 
         let arc_cfg = Arc::new(cfg);
-        let mut cache = self
-            .leaf_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut cache = self.leaf_cache.lock().unwrap_or_else(|e| e.into_inner());
         cache.put(normalized_host.to_string(), Arc::clone(&arc_cfg));
         Ok(arc_cfg)
     }
