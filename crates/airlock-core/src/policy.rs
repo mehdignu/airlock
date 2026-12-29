@@ -1,0 +1,465 @@
+//! YAML policy schema, built-in agent presets, and policy validation.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::budget::AutonomyBudget;
+use crate::path::{host_matches_pattern, path_matches_prefix, validate_and_canonicalize_path};
+use crate::taint::{TaintKind, TaintState};
+
+#[derive(Debug, Error)]
+pub enum PolicyError {
+    #[error("failed to parse policy YAML: {0}")]
+    Yaml(#[from] serde_yaml_ng::Error),
+    #[error("unsupported policy version {0} (expected 1)")]
+    UnsupportedVersion(u32),
+    #[error("invalid policy configuration: {0}")]
+    Invalid(String),
+}
+
+/// Built-in starter presets for common AI coding agents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AgentPreset {
+    ClaudeCode,
+    Codex,
+    OpenCode,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicyConfig {
+    pub version: u32,
+    #[serde(default = "default_agent_name")]
+    pub agent: String,
+    #[serde(default)]
+    pub preset: Option<AgentPreset>,
+    #[serde(default)]
+    pub initial_taint: TaintState,
+    #[serde(default)]
+    pub budget: BudgetConfig,
+    #[serde(default)]
+    pub secrets: BTreeMap<String, SecretRule>,
+    #[serde(default)]
+    pub filesystem: FilesystemConfig,
+    #[serde(default)]
+    pub rules: RulesConfig,
+}
+
+fn default_agent_name() -> String {
+    "generic-agent".to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BudgetConfig {
+    #[serde(default = "default_max_requests")]
+    pub max_requests: u64,
+    #[serde(default = "default_max_external_egress_mb")]
+    pub max_external_egress_mb: u64,
+    #[serde(default)]
+    pub max_llm_egress_mb: Option<u64>,
+    #[serde(default = "default_max_consecutive_denies")]
+    pub max_consecutive_denies: u32,
+    #[serde(default)]
+    pub max_cost_usd: Option<u64>,
+}
+
+fn default_max_requests() -> u64 {
+    500
+}
+fn default_max_external_egress_mb() -> u64 {
+    25
+}
+fn default_max_consecutive_denies() -> u32 {
+    8
+}
+
+impl Default for BudgetConfig {
+    fn default() -> Self {
+        Self {
+            max_requests: default_max_requests(),
+            max_external_egress_mb: default_max_external_egress_mb(),
+            max_llm_egress_mb: Some(500),
+            max_consecutive_denies: default_max_consecutive_denies(),
+            max_cost_usd: None,
+        }
+    }
+}
+
+impl BudgetConfig {
+    pub fn to_autonomy_budget(&self) -> AutonomyBudget {
+        AutonomyBudget {
+            max_requests: self.max_requests,
+            used_requests: 0,
+            max_external_egress_bytes: self.max_external_egress_mb.saturating_mul(1024 * 1024),
+            used_external_egress_bytes: 0,
+            max_llm_egress_bytes: self
+                .max_llm_egress_mb
+                .map(|mb| mb.saturating_mul(1024 * 1024)),
+            used_llm_egress_bytes: 0,
+            max_consecutive_denies: self.max_consecutive_denies,
+            consecutive_denies: 0,
+            max_cost_usd_micros: self.max_cost_usd.map(|d| d.saturating_mul(1_000_000)),
+            used_cost_usd_micros: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecretRule {
+    pub source_env: String,
+    #[serde(default = "default_ghost_prefix")]
+    pub ghost_prefix: String,
+    #[serde(default)]
+    pub allowed_hosts: Vec<String>,
+    #[serde(default)]
+    pub allow_basic_auth: bool,
+    #[serde(default = "default_true")]
+    pub reject_foreign_credentials: bool,
+}
+
+fn default_ghost_prefix() -> String {
+    "al_ghost_".to_string()
+}
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FilesystemConfig {
+    #[serde(default = "default_writable")]
+    pub writable: Vec<String>,
+    #[serde(default = "default_true")]
+    pub isolate_tool_caches: bool,
+    #[serde(default = "default_deny_write")]
+    pub deny_write: Vec<String>,
+    #[serde(default = "default_deny_read")]
+    pub deny_read: Vec<String>,
+}
+
+fn default_writable() -> Vec<String> {
+    vec!["./".to_string()]
+}
+
+fn default_deny_write() -> Vec<String> {
+    vec![
+        ".git/config".to_string(),
+        ".git/hooks".to_string(),
+        "airlock.yaml".to_string(),
+        ".envrc".to_string(),
+        ".mcp.json".to_string(),
+        ".vscode/tasks.json".to_string(),
+        ".claude/settings.json".to_string(),
+    ]
+}
+
+fn default_deny_read() -> Vec<String> {
+    vec![
+        "~/.ssh".to_string(),
+        "~/.aws".to_string(),
+        "~/.gnupg".to_string(),
+        "~/.kube".to_string(),
+        "~/.netrc".to_string(),
+        "~/.config/gh".to_string(),
+    ]
+}
+
+impl Default for FilesystemConfig {
+    fn default() -> Self {
+        Self {
+            writable: default_writable(),
+            isolate_tool_caches: true,
+            deny_write: default_deny_write(),
+            deny_read: default_deny_read(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RulesConfig {
+    #[serde(default)]
+    pub trusted_infra: Vec<HostRule>,
+    #[serde(default)]
+    pub private_sources: Vec<HostRule>,
+    #[serde(default)]
+    pub package_registries: Vec<HostRule>,
+    #[serde(default)]
+    pub untrusted_sources: Vec<HostRule>,
+    #[serde(default)]
+    pub mcp: Vec<McpRule>,
+    #[serde(default)]
+    pub on_lockdown: LockdownConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct HostRule {
+    pub host: String,
+    #[serde(default)]
+    pub path_prefix: Option<String>,
+    #[serde(default)]
+    pub methods: Vec<String>,
+    #[serde(default)]
+    pub require_secret: Option<String>,
+    #[serde(default)]
+    pub allow_private_ip: bool,
+    #[serde(default)]
+    pub allow_loopback: bool,
+    #[serde(default)]
+    pub taints_as: Option<TaintKind>,
+}
+
+impl HostRule {
+    /// Checks whether this rule matches the normalized host, canonical path, and HTTP method.
+    pub fn matches(&self, normalized_host: &str, canonical_path: &str, method: &str) -> bool {
+        if !host_matches_pattern(normalized_host, &self.host) {
+            return false;
+        }
+        if let Some(prefix) = &self.path_prefix
+            && !path_matches_prefix(canonical_path, prefix)
+        {
+            return false;
+        }
+        self.methods.is_empty()
+            || self
+                .methods
+                .iter()
+                .any(|m| m.eq_ignore_ascii_case(method))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct McpRule {
+    pub host: String,
+    #[serde(default)]
+    pub path_prefix: Option<String>,
+    #[serde(default)]
+    pub allow_tools: Vec<String>,
+    #[serde(default)]
+    pub taint_tools_as_untrusted: Vec<String>,
+    #[serde(default)]
+    pub deny_methods: Vec<String>,
+    #[serde(default)]
+    pub deny_tools_on_lockdown: Vec<String>,
+    #[serde(default)]
+    pub allow_private_ip: bool,
+    #[serde(default)]
+    pub allow_loopback: bool,
+}
+
+impl McpRule {
+    pub fn matches_endpoint(&self, normalized_host: &str, canonical_path: &str) -> bool {
+        if !host_matches_pattern(normalized_host, &self.host) {
+            return false;
+        }
+        if let Some(prefix) = &self.path_prefix
+            && !path_matches_prefix(canonical_path, prefix)
+        {
+            return false;
+        }
+        true
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct LockdownConfig {
+    #[serde(default)]
+    pub allow: Vec<HostRule>,
+}
+
+impl PolicyConfig {
+    /// Parses a YAML string into a validated `PolicyConfig`, merging any configured preset defaults.
+    pub fn from_yaml(yaml: &str) -> Result<Self, PolicyError> {
+        let mut cfg: PolicyConfig = serde_yaml_ng::from_str(yaml)?;
+        if cfg.version != 1 {
+            return Err(PolicyError::UnsupportedVersion(cfg.version));
+        }
+        if let Some(preset) = cfg.preset {
+            cfg.apply_preset_defaults(preset);
+        }
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Generates a ready-to-use starter policy for a given AI agent preset.
+    pub fn default_for_preset(preset: AgentPreset) -> Self {
+        let agent = match preset {
+            AgentPreset::ClaudeCode => "claude-code",
+            AgentPreset::Codex => "codex",
+            AgentPreset::OpenCode => "opencode",
+        };
+        let mut cfg = Self {
+            version: 1,
+            agent: agent.to_string(),
+            preset: Some(preset),
+            initial_taint: TaintState::PrivateOnly,
+            budget: BudgetConfig::default(),
+            secrets: BTreeMap::new(),
+            filesystem: FilesystemConfig::default(),
+            rules: RulesConfig::default(),
+        };
+        cfg.apply_preset_defaults(preset);
+        cfg
+    }
+
+    fn apply_preset_defaults(&mut self, preset: AgentPreset) {
+        let llm_hosts: Vec<(&str, &str, &str, &str, &str)> = match preset {
+            AgentPreset::ClaudeCode => vec![(
+                "api.anthropic.com",
+                "/v1/messages",
+                "ANTHROPIC_API_KEY",
+                "REAL_ANTHROPIC_API_KEY",
+                "sk-ant-alghost-",
+            )],
+            AgentPreset::Codex => vec![(
+                "api.openai.com",
+                "/v1/responses",
+                "OPENAI_API_KEY",
+                "REAL_OPENAI_API_KEY",
+                "sk-alghost-",
+            )],
+            AgentPreset::OpenCode => vec![
+                (
+                    "api.anthropic.com",
+                    "/v1/messages",
+                    "ANTHROPIC_API_KEY",
+                    "REAL_ANTHROPIC_API_KEY",
+                    "sk-ant-alghost-",
+                ),
+                (
+                    "api.openai.com",
+                    "/v1/responses",
+                    "OPENAI_API_KEY",
+                    "REAL_OPENAI_API_KEY",
+                    "sk-alghost-",
+                ),
+            ],
+        };
+
+        for (host, path_prefix, env_name, source_env, ghost_prefix) in llm_hosts {
+            let has_trusted = self
+                .rules
+                .trusted_infra
+                .iter()
+                .any(|r| r.host.eq_ignore_ascii_case(host));
+            if !has_trusted {
+                self.rules.trusted_infra.push(HostRule {
+                    host: host.to_string(),
+                    path_prefix: Some(path_prefix.to_string()),
+                    methods: vec!["POST".to_string(), "GET".to_string()],
+                    require_secret: if self.secrets.contains_key(env_name) {
+                        Some(env_name.to_string())
+                    } else {
+                        None
+                    },
+                    ..Default::default()
+                });
+            }
+            let has_lockdown = self
+                .rules
+                .on_lockdown
+                .allow
+                .iter()
+                .any(|r| r.host.eq_ignore_ascii_case(host));
+            if !has_lockdown {
+                self.rules.on_lockdown.allow.push(HostRule {
+                    host: host.to_string(),
+                    path_prefix: Some(path_prefix.to_string()),
+                    methods: vec!["POST".to_string(), "GET".to_string()],
+                    ..Default::default()
+                });
+            }
+            // Only populate secret stub when generating a clean preset template via `default_for_preset`
+            if self.secrets.is_empty() && self.rules.untrusted_sources.is_empty() {
+                self.secrets.insert(
+                    env_name.to_string(),
+                    SecretRule {
+                        source_env: source_env.to_string(),
+                        ghost_prefix: ghost_prefix.to_string(),
+                        allowed_hosts: vec![host.to_string()],
+                        allow_basic_auth: false,
+                        reject_foreign_credentials: true,
+                    },
+                );
+            }
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), PolicyError> {
+        if self.budget.max_requests == 0 {
+            return Err(PolicyError::Invalid(
+                "budget.max_requests must be > 0".into(),
+            ));
+        }
+        for (name, secret) in &self.secrets {
+            if name.trim().is_empty() || secret.source_env.trim().is_empty() {
+                return Err(PolicyError::Invalid(format!(
+                    "secret '{name}' must have a non-empty name and source_env"
+                )));
+            }
+            if secret.ghost_prefix.len() < 4 {
+                return Err(PolicyError::Invalid(format!(
+                    "secret '{name}' ghost_prefix must be at least 4 characters"
+                )));
+            }
+            if secret.allowed_hosts.is_empty() {
+                return Err(PolicyError::Invalid(format!(
+                    "secret '{name}' must specify at least one allowed_host"
+                )));
+            }
+        }
+        for rule in self
+            .rules
+            .trusted_infra
+            .iter()
+            .chain(&self.rules.private_sources)
+            .chain(&self.rules.package_registries)
+            .chain(&self.rules.untrusted_sources)
+            .chain(&self.rules.on_lockdown.allow)
+        {
+            if let Some(prefix) = &rule.path_prefix {
+                validate_and_canonicalize_path(prefix).map_err(|e| {
+                    PolicyError::Invalid(format!("invalid path_prefix '{prefix}': {e}"))
+                })?;
+            }
+            if let Some(req_secret) = &rule.require_secret
+                && !self.secrets.contains_key(req_secret)
+            {
+                return Err(PolicyError::Invalid(format!(
+                    "rule for '{}' references unknown require_secret '{req_secret}'",
+                    rule.host
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_example_policy_yaml() {
+        let yaml = include_str!("../../../airlock.example.yaml");
+        let cfg = PolicyConfig::from_yaml(yaml).expect("example policy must parse cleanly");
+        assert_eq!(cfg.version, 1);
+        assert_eq!(cfg.initial_taint, TaintState::PrivateOnly);
+        assert!(cfg.secrets.contains_key("GITHUB_TOKEN"));
+        assert!(cfg.secrets.contains_key("ANTHROPIC_API_KEY"));
+        assert_eq!(cfg.rules.mcp.len(), 1);
+    }
+
+    #[test]
+    fn rejects_invalid_policy_version_and_traversal_prefix() {
+        assert!(PolicyConfig::from_yaml("version: 2\n").is_err());
+        let bad_prefix = r#"
+version: 1
+rules:
+  private_sources:
+    - host: "api.github.com"
+      path_prefix: "/repos/../secret"
+"#;
+        assert!(PolicyConfig::from_yaml(bad_prefix).is_err());
+    }
+}
