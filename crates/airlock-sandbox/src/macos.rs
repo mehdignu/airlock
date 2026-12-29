@@ -1,0 +1,141 @@
+//! macOS `sandbox-exec` Seatbelt profile generator (SPEC S6, S11).
+//!
+//! Profile generation is compiled on all platforms so it can be unit-tested in Linux CI.
+
+use std::path::Path;
+
+use crate::config::{SandboxSpec, expand_tilde};
+
+/// Generates a strict Seatbelt (`.sb`) profile for macOS `sandbox-exec`:
+/// - Denies ALL IPv4/IPv6 network outbound except `localhost:<exact_proxy_port>` (SPEC S6)
+/// - Explicitly blocks `mDNSResponder`, LaunchServices (`open`), AppleEvents (`osascript`),
+///   and Pasteboard Mach IPC (SPEC S6, S11)
+/// - Restricts file writes strictly to `workspace_dir` + `session_tmp_dir` while blocking
+///   `.git/config`, `.git/hooks`, `airlock.yaml`, and workspace auto-exec files (SPEC S11)
+/// - Denies reads of host credential stores (`~/.ssh`, `~/.aws`, etc.) (SPEC S11)
+pub fn generate_seatbelt_profile(
+    proxy_port: u16,
+    spec: &SandboxSpec,
+    home: Option<&str>,
+) -> String {
+    let mut sb = String::new();
+    sb.push_str("(version 1)\n");
+    sb.push_str("(allow default)\n\n");
+
+    // 1. Network isolation: deny everything (IPv4, IPv6, UDP, DNS, other localhost ports),
+    //    allowing ONLY TCP outbound to the exact Airlock local proxy port.
+    sb.push_str("; --- Network Isolation (SPEC S6) ---\n");
+    sb.push_str("(deny network*)\n");
+    sb.push_str(&format!(
+        "(allow network-outbound (remote tcp \"localhost:{proxy_port}\"))\n\n"
+    ));
+
+    // 2. Mach IPC isolation: block DNS via mDNSResponder, `open` via LaunchServices,
+    //    `osascript` via AppleEvents, and clipboard exfiltration via Pasteboard.
+    sb.push_str("; --- Host IPC & DNS Bypass Blocking (SPEC S6, S11) ---\n");
+    for service in [
+        "com.apple.dnssd.service",
+        "com.apple.SystemConfiguration.DNSConfiguration",
+        "com.apple.mDNSResponder",
+        "com.apple.lsd",
+        "com.apple.coreservices.launchservicesd",
+        "com.apple.coreservices.appleevents",
+        "com.apple.pasteboard.1",
+        "com.apple.pboard",
+    ] {
+        sb.push_str(&format!(
+            "(deny mach-lookup (global-name \"{}\"))\n",
+            escape_sb(service)
+        ));
+    }
+    sb.push_str("(deny network-outbound (remote unix-socket (path-literal \"/var/run/mDNSResponder\")))\n\n");
+
+    // 3. Filesystem write confinement: deny all writes by default, allow only workspace + session tmp + tty/null.
+    sb.push_str("; --- Filesystem Write Confinement (SPEC S11) ---\n");
+    sb.push_str("(deny file-write*)\n");
+    sb.push_str("(allow file-write* (literal \"/dev/null\") (literal \"/dev/tty\") (subpath \"/dev/fd\"))\n");
+    sb.push_str(&format!(
+        "(allow file-write* (subpath \"{}\"))\n",
+        escape_sb(&spec.workspace_dir.to_string_lossy())
+    ));
+    sb.push_str(&format!(
+        "(allow file-write* (subpath \"{}\"))\n",
+        escape_sb(&spec.session_tmp_dir.to_string_lossy())
+    ));
+    for w in &spec.filesystem.writable {
+        let resolved = resolve_against_workspace(w, &spec.workspace_dir, home);
+        sb.push_str(&format!(
+            "(allow file-write* (subpath \"{}\"))\n",
+            escape_sb(&resolved.to_string_lossy())
+        ));
+    }
+
+    // Explicitly re-deny protected workspace config/persistence files (Seatbelt last-match wins).
+    for denied in &spec.filesystem.deny_write {
+        let resolved = resolve_against_workspace(denied, &spec.workspace_dir, home);
+        sb.push_str(&format!(
+            "(deny file-write* (subpath \"{}\") (literal \"{}\"))\n",
+            escape_sb(&resolved.to_string_lossy()),
+            escape_sb(&resolved.to_string_lossy())
+        ));
+    }
+
+    // 4. Host credential store read denials.
+    sb.push_str("\n; --- Host Credential Read Denial (SPEC S11) ---\n");
+    for denied_read in &spec.filesystem.deny_read {
+        let resolved = expand_tilde(denied_read, home);
+        sb.push_str(&format!(
+            "(deny file-read* (subpath \"{}\") (literal \"{}\"))\n",
+            escape_sb(&resolved.to_string_lossy()),
+            escape_sb(&resolved.to_string_lossy())
+        ));
+    }
+
+    sb
+}
+
+fn resolve_against_workspace(
+    entry: &str,
+    workspace: &Path,
+    home: Option<&str>,
+) -> std::path::PathBuf {
+    if entry.starts_with('~') {
+        expand_tilde(entry, home)
+    } else if Path::new(entry).is_absolute() {
+        std::path::PathBuf::from(entry)
+    } else {
+        workspace.join(entry)
+    }
+}
+
+fn escape_sb(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use airlock_core::FilesystemConfig;
+
+    #[test]
+    fn seatbelt_profile_blocks_dns_ipc_writes_and_credentials() {
+        let spec = SandboxSpec {
+            command: vec!["claude".into()],
+            workspace_dir: "/Users/dev/my-repo".into(),
+            session_tmp_dir: "/tmp/airlock-123".into(),
+            ca_bundle_path: "/tmp/airlock-123/ca.pem".into(),
+            proxy_auth_token: "tok".into(),
+            filesystem: FilesystemConfig::default(),
+            inject_env: vec![],
+            strip_env_keys: vec![],
+        };
+        let profile = generate_seatbelt_profile(49152, &spec, Some("/Users/dev"));
+        assert!(profile.contains("(deny network*)"));
+        assert!(profile.contains("(allow network-outbound (remote tcp \"localhost:49152\"))"));
+        assert!(profile.contains("com.apple.mDNSResponder"));
+        assert!(profile.contains("com.apple.lsd"));
+        assert!(profile.contains("com.apple.coreservices.appleevents"));
+        assert!(profile.contains("/Users/dev/my-repo/.git/config"));
+        assert!(profile.contains("/Users/dev/.ssh"));
+    }
+}

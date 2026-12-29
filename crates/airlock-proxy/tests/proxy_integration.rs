@@ -479,14 +479,21 @@ async fn test_https_mitm_and_host_mismatch_kills_session() {
         .await
         .unwrap();
     tls.write_all(
-        format!("GET /ping HTTP/1.1\r\n{}: localhost\r\nConnection: close\r\n\r\n", HOST).as_bytes(),
+        format!(
+            "GET /ping HTTP/1.1\r\n{}: localhost\r\nConnection: close\r\n\r\n",
+            HOST
+        )
+        .as_bytes(),
     )
     .await
     .unwrap();
     let mut out = Vec::new();
     tls.read_to_end(&mut out).await.unwrap();
     let text = String::from_utf8_lossy(&out);
-    assert!(text.contains("https-ok"), "unexpected HTTPS response: {text}");
+    assert!(
+        text.contains("https-ok"),
+        "unexpected HTTPS response: {text}"
+    );
 
     // 2. Domain fronting attack: CONNECT localhost, TLS SNI localhost, inner Host: evil.com -> 403 IDENTITY_MISMATCH + kill!
     let mut tcp2 = TcpStream::connect(proxy_addr).await.unwrap();

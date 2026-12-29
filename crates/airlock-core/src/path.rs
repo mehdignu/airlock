@@ -21,8 +21,8 @@ pub fn normalize_host(raw: &str) -> Result<String, PathError> {
         return Err(PathError::InvalidHost("dot-only host".into()));
     }
     for b in trimmed.bytes() {
-        let valid = b.is_ascii_alphanumeric()
-            || matches!(b, b'.' | b'-' | b'_' | b':' | b'[' | b']');
+        let valid =
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b':' | b'[' | b']');
         if !valid {
             return Err(PathError::InvalidHost(format!(
                 "disallowed byte 0x{b:02x} in host"
@@ -81,10 +81,7 @@ pub fn validate_and_canonicalize_path(raw: &str) -> Result<String, PathError> {
             let lo = hex_val(bytes[i + 2])
                 .ok_or_else(|| PathError::InvalidPath("invalid hex in percent-encoding".into()))?;
             let decoded = (hi << 4) | lo;
-            if decoded <= 0x1f
-                || decoded == 0x7f
-                || matches!(decoded, b'.' | b'/' | b'\\')
-            {
+            if decoded <= 0x1f || decoded == 0x7f || matches!(decoded, b'.' | b'/' | b'\\') {
                 return Err(PathError::InvalidPath(format!(
                     "forbidden percent-encoded byte %{:02x}",
                     decoded

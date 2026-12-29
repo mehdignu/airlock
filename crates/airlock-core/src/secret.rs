@@ -410,7 +410,10 @@ mod tests {
         );
 
         // Git HTTPS Basic Auth round-trip.
-        let basic = format!("Basic {}", B64_STD.encode(format!("x-access-token:{ghost}")));
+        let basic = format!(
+            "Basic {}",
+            B64_STD.encode(format!("x-access-token:{ghost}"))
+        );
         let swapped_basic = vault
             .swap_header_for_host("github.com", &basic)
             .expect("should swap Basic Auth");

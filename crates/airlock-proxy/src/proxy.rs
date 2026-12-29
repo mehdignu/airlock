@@ -376,7 +376,11 @@ async fn handle_l7_request(
     let header_pairs: Vec<(String, String)> = headers
         .iter()
         .filter(|(k, _)| *k != PROXY_AUTHORIZATION)
-        .filter_map(|(k, v)| v.to_str().ok().map(|vs| (k.as_str().to_string(), vs.to_string())))
+        .filter_map(|(k, v)| {
+            v.to_str()
+                .ok()
+                .map(|vs| (k.as_str().to_string(), vs.to_string()))
+        })
         .collect();
     let header_refs: Vec<(&str, &str)> = header_pairs
         .iter()
@@ -438,7 +442,11 @@ async fn handle_l7_request(
 
     let ghost_leak_env = normalized_for_mcp
         .as_deref()
-        .and_then(|h| state.vault.detect_ghost_leak(h, &raw_fields, inspect_body_slice))
+        .and_then(|h| {
+            state
+                .vault
+                .detect_ghost_leak(h, &raw_fields, inspect_body_slice)
+        })
         .map(|b| b.env_name.as_str());
 
     let foreign_cred_env = normalized_for_mcp
@@ -450,7 +458,11 @@ async fn handle_l7_request(
         .vault
         .bindings()
         .iter()
-        .filter(|b| state.vault.request_has_required_ghost(&b.env_name, &header_refs))
+        .filter(|b| {
+            state
+                .vault
+                .request_has_required_ghost(&b.env_name, &header_refs)
+        })
         .map(|b| b.env_name.clone())
         .collect();
 
@@ -624,7 +636,11 @@ async fn handle_l7_request(
                 state.config.audit_mode,
                 Some(e.to_string()),
             );
-            return simple_json_error(StatusCode::FORBIDDEN, "UPSTREAM_DIAL_BLOCKED", &e.to_string());
+            return simple_json_error(
+                StatusCode::FORBIDDEN,
+                "UPSTREAM_DIAL_BLOCKED",
+                &e.to_string(),
+            );
         }
     };
 
@@ -672,7 +688,9 @@ async fn handle_l7_request(
 
     // Build upstream request body (either pre-validated buffered bytes or streaming guarded body).
     let upstream_body: BoxBody = if let Some(bytes) = buffered_body {
-        Full::new(bytes).map_err(|never| -> BoxError { match never {} }).boxed()
+        Full::new(bytes)
+            .map_err(|never| -> BoxError { match never {} })
+            .boxed()
     } else if let Some(stream_in) = streaming_body {
         GuardedRequestBody {
             inner: stream_in,
@@ -1014,7 +1032,10 @@ impl Body for ScrubbingResponseBody {
 }
 
 fn verify_proxy_auth(headers: &HeaderMap, expected_token: &str) -> bool {
-    let Some(val) = headers.get(PROXY_AUTHORIZATION).and_then(|v| v.to_str().ok()) else {
+    let Some(val) = headers
+        .get(PROXY_AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    else {
         return false;
     };
     let trimmed = val.trim();
@@ -1050,8 +1071,8 @@ fn extract_http_host_port(req: &Request<Incoming>) -> Result<(String, u16), Stri
         let port = auth.port_u16().unwrap_or(80);
         return Ok((host, port));
     }
-    let hdr = extract_host_header_only(req.headers())
-        .ok_or_else(|| "missing Host header".to_string())?;
+    let hdr =
+        extract_host_header_only(req.headers()).ok_or_else(|| "missing Host header".to_string())?;
     let host = normalize_host(&hdr).map_err(|e| e.to_string())?;
     let port = req
         .headers()
