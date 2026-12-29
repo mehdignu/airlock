@@ -15,9 +15,10 @@ use airlock_core::{
     AgentPreset, AgentSession, PolicyConfig, SecretBinding, SecretValue, SecretVault,
     generate_ghost_token,
 };
+#[cfg(target_os = "linux")]
+use airlock_proxy::serve_stream;
 use airlock_proxy::{
-    EphemeralCa, KillReason, ProxyConfig, ProxyState, StderrAuditSink, serve_stream,
-    start_tcp_proxy,
+    EphemeralCa, KillReason, ProxyConfig, ProxyState, StderrAuditSink, start_tcp_proxy,
 };
 use airlock_sandbox::{SandboxSpec, build_child_env, generate_seatbelt_profile};
 use anyhow::{Context, Result};

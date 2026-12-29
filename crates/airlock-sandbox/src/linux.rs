@@ -309,13 +309,36 @@ fn setup_mount_namespace(spec: &SandboxSpec) -> Result<(), LinuxSandboxError> {
     );
 
     // Mount fresh `/proc` reflecting only our isolated PID namespace (blocks host `/proc/<airlock>`).
-    let _ = mount(
+    // Fallback via a temporary mountpoint handles kernels where `/proc` has locked submounts.
+    if mount(
         Some("proc"),
         "/proc",
         Some("proc"),
         MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC,
         None::<&str>,
-    );
+    )
+    .is_err()
+    {
+        let tmp_proc = spec.session_tmp_dir.join(".airlock-proc");
+        let _ = fs::create_dir_all(&tmp_proc);
+        if mount(
+            Some("proc"),
+            &tmp_proc,
+            Some("proc"),
+            MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC,
+            None::<&str>,
+        )
+        .is_ok()
+        {
+            let _ = mount(
+                Some(&tmp_proc),
+                "/proc",
+                None::<&str>,
+                MsFlags::MS_BIND | MsFlags::MS_REC,
+                None::<&str>,
+            );
+        }
+    }
 
     // Empty read-only tmpfs directory used to mask sensitive host directories.
     let empty_mask_dir = spec.session_tmp_dir.join(".airlock-mask");

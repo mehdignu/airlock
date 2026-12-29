@@ -41,16 +41,18 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: rustsec/audit-check@v2
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: taiki-e/install-action@cargo-audit
+      - name: Audit Cargo.lock against RustSec advisories
+        run: cargo audit
 
   cargo-deny:
     name: Supply-Chain & License Check (cargo-deny)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: EmbarkStudios/cargo-deny-action@v2
+      - uses: taiki-e/install-action@cargo-deny
+      - name: Run cargo-deny checks
+        run: cargo deny check
 
   mutation-tests:
     name: Mutation Testing (airlock-core)

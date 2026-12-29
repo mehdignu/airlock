@@ -24,7 +24,7 @@ serde_json.workspace = true
 serde_yaml_ng.workspace = true
 tokio.workspace = true
 
-[dev-dependencies]
+[target.'cfg(target_os = "linux")'.dev-dependencies]
 hyper.workspace = true
 hyper-util.workspace = true
 http.workspace = true

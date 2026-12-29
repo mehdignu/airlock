@@ -1,6 +1,8 @@
 //! Adversarial end-to-end tests running the REAL compiled `airlock` binary
 //! inside the REAL Linux OS sandbox (namespaces + SCM_RIGHTS bridge + Landlock + seccomp).
 
+#![cfg(target_os = "linux")]
+
 use std::fs;
 use std::net::SocketAddr;
 use std::process::Command;
