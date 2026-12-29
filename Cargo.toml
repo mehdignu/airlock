@@ -47,5 +47,5 @@ tokio = { version = "1", features = ["full"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging", "tls12"] }
 tokio-util = "0.7"
 tracing = "0.1"
-webpki-roots = "0.26"
+webpki-roots = "1.0"
 zeroize = { version = "1", features = ["derive"] }
