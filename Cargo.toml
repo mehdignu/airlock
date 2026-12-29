@@ -1,0 +1,53 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/airlock-core",
+    "crates/airlock-proxy",
+    "crates/airlock-sandbox",
+    "crates/airlock-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/mehdignu/airlock"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[workspace.dependencies]
+airlock-core = { path = "crates/airlock-core" }
+airlock-proxy = { path = "crates/airlock-proxy" }
+airlock-sandbox = { path = "crates/airlock-sandbox" }
+
+anyhow = "1"
+base64 = "0.22"
+bytes = "1"
+clap = { version = "4", features = ["derive"] }
+flate2 = "1"
+getrandom = "0.3"
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "client", "server"] }
+hyper-util = { version = "0.1", features = ["tokio", "http1"] }
+libc = "0.2"
+lru = "0.12"
+proptest = "1"
+rcgen = "0.13"
+rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
+rustls-pemfile = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml_ng = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging", "tls12"] }
+tokio-util = "0.7"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+webpki-roots = "0.26"
+zeroize = { version = "1", features = ["derive"] }
