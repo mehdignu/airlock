@@ -562,7 +562,7 @@ mod tests {
         AgentSession::new(
             "al_sess_test".into(),
             "task_1".into(),
-            "mehdi".into(),
+            "dev-user".into(),
             "claude-code".into(),
             policy,
             1_700_000_000_000,

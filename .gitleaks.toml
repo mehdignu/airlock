@@ -1,0 +1,14 @@
+title = "Airlock Gitleaks Configuration"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Allow synthetic dummy tokens used exclusively in Airlock unit and integration tests"
+regexes = [
+    '''ghp_REAL_[A-Za-z0-9_]+''',
+    '''ghp_TOP_SECRET_[A-Za-z0-9_]+''',
+    '''ghp_ATTACKER_[A-Za-z0-9_]+''',
+    '''sk-ant-alghost-[A-Za-z0-9_-]*''',
+    '''al_ghost_[A-Za-z0-9_-]*''',
+]
