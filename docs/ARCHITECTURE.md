@@ -1,5 +1,9 @@
 # Airlock Architecture
 
+<p align="center">
+  <img src="../assets/airlock-architecture.png" alt="Airlock Security Architecture — Two-World Isolation" width="100%" />
+</p>
+
 Airlock splits cleanly into four Rust crates with a strict trust boundary between a **pure, deterministic policy core** and a **timeout-bounded I/O & OS sandbox layer**.
 
 ```text

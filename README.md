@@ -38,21 +38,9 @@ a single prompt injection can silently steal keys or exfiltrate source code. Tra
 
 ## How It Works
 
-```text
-┌─────────────────────────────────────────────────────────────────────────┐
-│ HOST: `airlock` (PR_SET_DUMPABLE=0, secrets & CA key in RAM, zeroized)  │
-│  • Local MITM Proxy (`rustls`): Ghost Swap, Anti-SSRF, MCP L7, Taint    │
-│  • Host-only control socket (`airlock kill <session_id>`)               │
-└───────────────────────────────────▲─────────────────────────────────────┘
-                                    │ inherited SCM_RIGHTS fd (zero host sockets)
-┌───────────────────────────────────▼─────────────────────────────────────┐
-│ SANDBOXED AGENT: `claude` + bash, git, python, cargo, stdio MCP servers │
-│  • Network: isolated Linux NetNS / macOS Seatbelt (no raw TCP/UDP/DNS)  │
-│  • Filesystem: writes confined to workspace + temp dir; `.git/config`,  │
-│    `~/.ssh`, `~/.aws`, `airlock.yaml` protected; isolated tool caches   │
-│  • Env: ONLY fake Ghost Tokens (`sk-ant-alghost-…`, `al_ghost_gh_…`)    │
-└─────────────────────────────────────────────────────────────────────────┘
-```
+<p align="center">
+  <img src="assets/airlock-architecture.png" alt="Airlock Security Architecture — Two-World Isolation between Host Process and Sandboxed Agent" width="100%" />
+</p>
 
 ### Core Capabilities
 
