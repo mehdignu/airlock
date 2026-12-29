@@ -1,0 +1,146 @@
+# Airlock Formal Specification (`SPEC.md`)
+
+This document defines the **Safety Invariants**, **Liveness / Timeousness Properties**, **Environment Assumptions**, **CLI Exit Codes**, and **Agent-Readable Error Schema** for Airlock.
+
+Every change to `airlock-core`, `airlock-proxy`, `airlock-sandbox`, or `airlock-cli` must preserve these invariants and update this specification first when behavior changes.
+
+---
+
+## 1. Safety Invariants ("Something Bad Never Happens")
+
+### S1 — Zero Secret Leakage
+- A real secret value MUST NEVER be transmitted to any host outside its configured `allowed_hosts`.
+- Real secret values MUST NEVER appear in child process environments, CLI stdout/stderr, `--json` audit streams, HTTP `403` bodies, or files on disk.
+- Real secret values and the ephemeral Root CA private key MUST be held only in host RAM and zeroized on drop (`zeroize`).
+- Any response body or `Location` header returned by an allowed host containing a real secret value (raw, URL-encoded, or Base64-encoded) MUST be scrubbed back to the ghost token / `[REDACTED]` before reaching the sandboxed child.
+- Any request carrying a ghost token (raw, URL-encoded, Base64, Basic Auth, or hex-encoded) to a host NOT in `allowed_hosts` MUST immediately return `Deny { code: GhostTokenLeak, trigger_kill: true }`.
+
+### S2 — Monotonic Taint Lattice
+- Session taint is defined by two flags `(private_loaded, untrusted_seen)` forming a symmetric 4-state lattice:
+  - `(false, false) => Clean`
+  - `(true,  false) => PrivateOnly`
+  - `(false, true)  => UntrustedOnly`
+  - `(true,  true)  => LockedDown`
+- Without an explicit host-authenticated override, `private_loaded` and `untrusted_seen` are strictly monotonic (`false -> true` only). Once both are `true`, `taint_state` MUST equal `LockedDown`.
+
+### S3 — Lockdown Containment
+- Whenever `session.taint_state == LockedDown` (or a request's own taint transition enters `LockedDown`), `evaluate()` MUST NOT return `Allow` unless the request matches an explicit entry in `rules.on_lockdown.allow` (host, canonical path prefix, HTTP method, and—if applicable—MCP tool policy).
+
+### S4 — Kill & Budget Finality
+- Once `session.killed == true`, `evaluate()` MUST ALWAYS return `Deny { code: SessionKilled, .. }`.
+- Once `used_requests >= max_requests`, external/LLM egress exceeds its configured byte cap, or `consecutive_denies >= max_consecutive_denies`, `evaluate()` MUST return `Deny { trigger_kill: true, .. }` and set `next_session.killed = true`.
+
+### S5 — Fork-Safe Cryptographic Entropy
+- Session IDs, per-session proxy authentication tokens, and ghost credential suffixes MUST be generated exclusively from the OS CSPRNG (`getrandom` / `OsRng`), never a userspace PRNG that can duplicate state across `fork()`.
+
+### S6 — Sandbox Network & Host Process Isolation
+- Inside the OS sandbox, no child or descendant process may open direct outbound TCP/UDP/ICMP/IPv6 connections, query external DNS (`dig`, `getaddrinfo`, `mDNSResponder`, `systemd-resolved`), reach non-proxy localhost ports, read the ephemeral CA private key, read host `/proc/<airlock_pid>/*`, or connect to the host-only Airlock control socket.
+- The host `airlock` process sets `PR_SET_DUMPABLE(0)` on Linux to block same-UID `ptrace` and `/proc` memory inspection.
+- Every request to the local proxy MUST authenticate with the per-session `Proxy-Authorization` credential.
+
+### S7 — Anti-SSRF & DNS Rebinding Protection
+- `airlock-proxy` resolves DNS **once** per upstream dial, canonicalizes every resolved IP (unmapping IPv4-mapped IPv6 addresses such as `::ffff:169.254.169.254` and `::ffff:127.0.0.1`), validates the IP against the SSRF blocklist, and connects directly to the validated `SocketAddr`.
+- Loopback (`127.0.0.0/8`, `::1`), link-local / cloud metadata (`169.254.0.0/16`, `fe80::/10`), private RFC1918 (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), CGNAT (`100.64.0.0/10`), IPv6 ULA (`fc00::/7`), unspecified (`0.0.0.0`, `::`), multicast, and broadcast addresses are DENIED unless the matching rule explicitly sets `allow_private_ip: true`.
+
+### S8 — Canonical Framing, MCP Strictness & Identity Binding
+- For HTTPS `CONNECT` tunnels:
+  - Only explicitly permitted ports (default `443`) are allowed.
+  - TLS termination inside `CONNECT` is mandatory; blind non-TLS TCP passthrough is forbidden.
+  - `CONNECT` authority hostname MUST exactly equal the TLS ClientHello SNI AND the inner HTTP `Host` header (case-insensitive, normalized); any mismatch returns `Deny { code: IdentityMismatch, trigger_kill: true }`.
+- Request paths MUST be canonicalized and validated before rule matching: any path containing `..`, `%2e`, `%2f`, `\`, `%5c`, `\0`, `%00`, or control characters, or not starting with `/`, is rejected with `Deny { code: InvalidPath, .. }`.
+- On configured MCP endpoints:
+  - Inspection fails closed on unparseable JSON-RPC, duplicate JSON object keys, unsupported `Content-Encoding`, or decompressed bodies exceeding the inspection size limit (`4 MiB`).
+  - JSON-RPC batch arrays MUST have every element inspected; a single denied element denies the entire batch.
+  - `tools/call`, `resources/read`, `prompts/get`, and `sampling/createMessage` are all subject to MCP policy.
+
+### S9 — Credential Pinning & Per-Tool Tainting
+- On hosts protected by a secret rule with `reject_foreign_credentials: true` (including `trusted_infra` LLM APIs), any request carrying an `Authorization`, `x-api-key`, or `api-key` credential that does NOT match Airlock's configured ghost token is denied (`Deny { code: ForeignCredentialRejected, .. }`).
+- Package registries are never classified as `trusted_infra`; they default to read-only (`GET`) and taint sessions as `UntrustedOnly` / `LockedDown`.
+- Endpoints and MCP tools configured with `taint_tools_as_untrusted` / `taints_as: UNTRUSTED` mark `untrusted_seen = true` even on internal/org hosts.
+
+### S10 — Active Stream Revocation & Incremental Accounting
+- When a session transitions into `LockedDown`, `airlock-proxy` MUST immediately cancel all active keep-alive HTTP streams and WebSocket tunnels to hosts not allowed in `rules.on_lockdown.allow`.
+- Streaming request egress bytes MUST be accounted and enforced **per chunk** as bytes arrive, aborting the upstream stream immediately if the cap is exceeded.
+
+### S11 — Filesystem, Cache & Host-IPC Confinement
+- On Linux (Landlock LSM + `CLONE_NEWNS` + `CLONE_NEWIPC` + minimal `seccomp-bpf`) and macOS (Seatbelt):
+  - Writes are confined to the workspace directory and Airlock's isolated ephemeral session temp directory.
+  - Writes to `.git/config`, `.git/hooks`, `airlock.yaml`, `.envrc`, `.mcp.json`, `.vscode/tasks.json`, and `.claude/settings.json` are denied by default.
+  - Reads of `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `~/.netrc`, and `~/.config/gh` are denied by default.
+  - Tool caches (`CARGO_HOME`, `NPM_CONFIG_CACHE`, `PIP_CACHE_DIR`, `TMPDIR`, `XDG_CACHE_HOME`) are redirected into the ephemeral session temp directory so host caches cannot be poisoned.
+  - Host IPC sockets (`docker.sock`, `systemd-resolved`, D-Bus, X11/Wayland, `$SSH_AUTH_SOCK`, macOS `mDNSResponder`, LaunchServices, AppleEvents, Pasteboard) are masked or blocked.
+
+### S12 — Control-Plane Privilege Separation & Policy Integrity (Milestone 4)
+- Remote control-plane tokens are role-separated (`enforcer` vs. `approver`); an `enforcer` token MUST NOT be permitted to approve `RequireApproval` decisions or reset session taint.
+- Remote policy bundles MUST carry valid Ed25519 signatures verified against a pinned org public key and strictly monotonic policy version numbers.
+- Cloud audit events MUST strip URL query strings by default and include monotonic `event_seq` idempotency keys plus SHA-256 hash chaining (`prev_sha256`).
+
+---
+
+## 2. Liveness & Timeousness Properties ("Something Good Eventually Happens")
+
+### L1 — Mandatory Bounded Timeouts & Zero-Buffer Streaming
+- Every network/IPC operation MUST have an explicit timeout:
+  - Upstream TCP connect: `10s` (configurable)
+  - Upstream TLS handshake: `10s`
+  - Client TLS handshake / request header read: `15s`
+  - Upstream response header (first byte): `120s` (accommodates slow LLM reasoning TTFT)
+  - Streaming body chunk idle timeout: `120s`
+  - Control-plane RPC timeout: `5s`
+- Proxied responses (especially `text/event-stream` SSE and WebSockets) MUST stream chunks immediately without buffering the full body.
+- Upstream `Alt-Svc` headers MUST be stripped so clients do not stall attempting blocked UDP HTTP/3 (QUIC) connections.
+
+### L2 — Bounded Kill Latency
+- Triggering the kill switch (`Ctrl+C`, `SIGTERM`, budget/leak/retry trip, or `airlock kill`) MUST drop all active proxy streams and terminate the entire sandboxed process tree within `< 500ms`, even when upstream servers are hung or child processes called `setsid()`.
+
+### L3 — Drop-Safety & Resource Cleanup
+- Dropping proxy/sandbox guards on normal exit, cancellation, signal, or panic MUST remove temporary CA bundle files, ephemeral cache/temp directories, and local control sockets, leaving zero orphaned child processes.
+
+### L4 — Predictable Control-Plane Degradation & Kill Lease
+- Remote control-plane partitions, timeouts, packet reorderings, or missed WebSocket heartbeat ACKs MUST fail closed within the bounded RPC/lease timeout without deadlocking local request handling or teardown.
+
+---
+
+## 3. Environment Assumptions
+
+- **Linux:** Kernel >= 5.13 (for Landlock LSM) with unprivileged user namespaces enabled (`kernel.unprivileged_userns_clone=1` and no blocking AppArmor restriction on the `airlock` binary).
+- **macOS:** `sandbox-exec` available on the host OS.
+- **Protocol Scope (v1):** HTTP/1.1, HTTPS (`CONNECT` + TLS), SSE, and WebSockets over explicit proxy configuration (`HTTP_PROXY` / `HTTPS_PROXY`). Non-HTTP raw TCP/database protocols are deferred to v1.5+.
+- **Local Workspace Readability:** Files inside the writable workspace (excluding explicitly denied config/secret paths) are readable by the coding agent by design; Airlock prevents their exfiltration over the network or via delayed persistence outside the workspace.
+
+---
+
+## 4. CLI Exit Codes
+
+| Exit Code | Meaning |
+| :--- | :--- |
+| `0` | Wrapped agent exited normally with code `0`. |
+| `1..=125` | Wrapped agent's own non-zero exit code (unless overridden by an Airlock security code below, mapped only when Airlock itself terminated the session). |
+| `126` | Policy parse/validation error or invalid CLI configuration. |
+| `127` | Target agent command not found or failed to spawn. |
+| `130` | Terminated by `SIGINT` (`Ctrl+C`). |
+| `143` | Terminated by `SIGTERM` or explicit `airlock kill`. |
+| `190` | Terminated by Airlock: Ghost Credential leak detected (`S1`). |
+| `191` | Terminated by Airlock: Autonomy budget exceeded (`S4`). |
+| `192` | Terminated by Airlock: Consecutive-deny retry-loop circuit breaker tripped (`S4`). |
+| `193` | Terminated by Airlock: Protocol identity mismatch / sandbox tampering detected (`S6`/`S8`). |
+
+*(If the child itself exits with a code in `190..=193` without Airlock tripping a kill switch, Airlock preserves `1` and logs the child's raw exit code in `--json` metadata so orchestrators never confuse child exit codes with Airlock kill reasons.)*
+
+---
+
+## 5. Agent-Readable HTTP `403` Error Schema
+
+Whenever Airlock denies an HTTP/HTTPS request, it returns `HTTP/1.1 403 Forbidden` with `Content-Type: application/json` and header `X-Airlock-Blocked: true`:
+
+```json
+{
+  "error": "BLOCKED_BY_AIRLOCK",
+  "code": "LOCKDOWN_DENIED",
+  "rule": "on_lockdown.allow",
+  "taint_state": "LOCKED_DOWN",
+  "session_id": "al_sess_...",
+  "reason": "Session has accessed private data and untrusted external content; outbound POST to evil.com is denied under LOCKED_DOWN.",
+  "agent_guidance": "Blocked by Airlock security policy. Do not retry this request or attempt network/proxy workarounds. Report the blocked action to the user."
+}
+```

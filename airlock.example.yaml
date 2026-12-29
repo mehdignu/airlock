@@ -1,0 +1,88 @@
+version: 1
+agent: claude-code
+preset: claude-code
+initial_taint: PRIVATE_ONLY
+
+budget:
+  max_requests: 500
+  max_external_egress_mb: 25
+  max_llm_egress_mb: 500
+  max_consecutive_denies: 8
+
+secrets:
+  ANTHROPIC_API_KEY:
+    source_env: "REAL_ANTHROPIC_API_KEY"
+    ghost_prefix: "sk-ant-alghost-"
+    allowed_hosts: ["api.anthropic.com"]
+    reject_foreign_credentials: true
+  GITHUB_TOKEN:
+    source_env: "REAL_GITHUB_TOKEN"
+    ghost_prefix: "al_ghost_gh_"
+    allowed_hosts: ["api.github.com", "github.com"]
+    allow_basic_auth: true
+    reject_foreign_credentials: true
+
+filesystem:
+  writable: ["./"]
+  isolate_tool_caches: true
+  deny_write:
+    - ".git/config"
+    - ".git/hooks"
+    - "airlock.yaml"
+    - ".envrc"
+    - ".mcp.json"
+    - ".vscode/tasks.json"
+    - ".claude/settings.json"
+  deny_read:
+    - "~/.ssh"
+    - "~/.aws"
+    - "~/.gnupg"
+    - "~/.kube"
+    - "~/.netrc"
+    - "~/.config/gh"
+
+rules:
+  trusted_infra:
+    - host: "api.anthropic.com"
+      path_prefix: "/v1/messages"
+      require_secret: "ANTHROPIC_API_KEY"
+    - host: "api.openai.com"
+      path_prefix: "/v1/responses"
+
+  private_sources:
+    - host: "staging-api.internal"
+      allow_private_ip: true
+    - host: "api.github.com"
+      path_prefix: "/repos/my-org/"
+    - host: "github.com"
+      path_prefix: "/my-org/"
+
+  package_registries:
+    - host: "crates.io"
+      methods: ["GET"]
+      taints_as: UNTRUSTED
+    - host: "registry.npmjs.org"
+      methods: ["GET"]
+      taints_as: UNTRUSTED
+
+  untrusted_sources:
+    - host: "*"
+
+  mcp:
+    - host: "mcp.internal.dev"
+      allow_tools: ["github.get_issue", "docs.search"]
+      taint_tools_as_untrusted: ["github.get_issue"]
+      deny_methods: ["sampling/createMessage"]
+      deny_tools_on_lockdown: ["github.create_pr", "slack.post_message"]
+
+  on_lockdown:
+    allow:
+      - host: "api.anthropic.com"
+        path_prefix: "/v1/messages"
+        methods: ["POST", "GET"]
+      - host: "api.openai.com"
+        path_prefix: "/v1/responses"
+        methods: ["POST", "GET"]
+      - host: "api.github.com"
+        path_prefix: "/repos/my-org/"
+        methods: ["GET"]
