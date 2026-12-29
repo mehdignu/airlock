@@ -1,47 +1,166 @@
+<p align="center">
+  <img src="assets/airlock-banner.png" alt="Airlock — Zero-Trust Egress Gateway & OS Sandbox for AI Agents" width="100%" />
+</p>
+
+<p align="center">
+  <a href="https://github.com/mehdignu/airlock/actions/workflows/ci.yml"><img src="https://github.com/mehdignu/airlock/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="https://github.com/mehdignu/airlock/actions/workflows/security.yml"><img src="https://github.com/mehdignu/airlock/actions/workflows/security.yml/badge.svg" alt="Security & Verification" /></a>
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="License: Apache-2.0" /></a>
+  <img src="https://img.shields.io/badge/rust-1.85%2B-orange.svg" alt="Rust" />
+</p>
+
 # Airlock
 
-**Zero-Trust Egress Gateway & OS Sandbox for AI Agents**
+**Airlock** is a lightweight, single-binary Rust **Zero-Trust egress gateway and OS sandbox built specifically for AI agents** (Claude Code, Codex, OpenCode, Cursor, and headless CI bots).
 
-Airlock wraps coding assistants (Claude Code, Codex, OpenCode, Cursor) and headless CI agents in a single CLI command so they can use APIs and tools **without ever holding real credentials, bypassing DNS/network rules, or exfiltrating private data**.
+Wrap any agent in one command:
 
 ```bash
 airlock run --policy ./airlock.yaml -- claude
 ```
 
-## Key Capabilities
+Airlock traps the agent **and every subprocess it spawns** (`bash`, `git`, `python`, `curl`, local stdio MCP servers) so the agent can use APIs and tools normally—**without ever holding real secrets, bypassing DNS/network rules, or exfiltrating private data**.
 
-- **Ghost Credentials:** Injects fake placeholder tokens (`al_ghost_...`, `sk-ant-alghost-...`) into the agent's environment and swaps them for real secrets in flight only on policy-approved hosts (including HTTP Basic Auth for `git`). Real keys and the ephemeral Root CA private key stay strictly in host RAM (`zeroize` on drop).
-- **Dynamic Taint Lockdown (Anti-Lethal-Trifecta):** Symmetric 4-state taint lattice (`CLEAN`, `PRIVATE_ONLY`, `UNTRUSTED_ONLY`, `LOCKED_DOWN`) automatically locks down egress and revokes open non-allowlisted connections/WebSockets the instant private data and untrusted external content mix.
-- **Unbypassable OS Containment:**
-  - **Linux:** Unprivileged `CLONE_NEWUSER | CLONE_NEWNET | CLONE_NEWPID | CLONE_NEWNS | CLONE_NEWIPC`, inherited `SCM_RIGHTS` loopback-to-proxy bridge (zero exposed host sockets), `PR_SET_DUMPABLE(0)`, Landlock LSM filesystem confinement, ephemeral session tool caches, and seccomp-bpf filtering.
-  - **macOS:** `sandbox-exec` Seatbelt profile restricting outbound network to the exact local proxy port while blocking `mDNSResponder`, LaunchServices, AppleEvents, Pasteboard, and host credential stores.
-- **Built for AI Agents:** Zero-buffer SSE/WebSocket streaming, separate LLM vs. external egress budgets, strict remote MCP JSON-RPC inspection, agent-readable JSON `403` block diagnostics, consecutive-deny retry-loop circuit breaker, `--audit` policy discovery, and `--json` structured logs.
-- **Verified Rust Architecture:** Pure, `#![forbid(unsafe_code)]`, WASM-ready policy/taint core (`airlock-core`) verified with `proptest` and `cargo-mutants`, paired with timeout-bounded proxy and adversarial E2E scenarios.
+---
 
-## Workspace Layout
+## Why Airlock?
 
-- `crates/airlock-core` — Pure deterministic policy, taint lattice, budget, MCP JSON-RPC, anti-SSRF IP validator, and Ghost Credential engine (`#![forbid(unsafe_code)]`).
-- `crates/airlock-proxy` — Ephemeral in-memory Root CA and zero-buffer streaming HTTP/HTTPS/WS MITM proxy (`tokio`, `hyper`, `rustls`).
-- `crates/airlock-sandbox` — OS-level network, IPC, syscall, and filesystem sandbox (Linux namespaces + Landlock + seccomp; macOS Seatbelt).
-- `crates/airlock-cli` — `airlock` single static binary (`run`, `kill`, `init`).
+Coding and autonomous AI agents routinely run with **your** shell permissions, **your** real API keys, and **unrestricted internet access**. When an agent simultaneously has access to:
+1. **Private data & credentials** (local repo, `GITHUB_TOKEN`, internal APIs),
+2. **Untrusted external input** (docs, web pages, GitHub issue comments, third-party packages), and
+3. **Outbound network access** (`curl`, raw sockets, `dig`, remote MCP tools),
+
+a single prompt injection can silently steal keys or exfiltrate source code. Traditional VPNs, firewalls, and `.env` files operate at the host level—not per agent session.
+
+**Airlock assumes the agent can be prompt-injected at any moment** and enforces hard OS- and L7-proxy boundaries the agent cannot reason its way around.
+
+---
+
+## How It Works
+
+```text
+┌─────────────────────────────────────────────────────────────────────────┐
+│ HOST: `airlock` (PR_SET_DUMPABLE=0, secrets & CA key in RAM, zeroized)  │
+│  • Local MITM Proxy (`rustls`): Ghost Swap, Anti-SSRF, MCP L7, Taint    │
+│  • Host-only control socket (`airlock kill <session_id>`)               │
+└───────────────────────────────────▲─────────────────────────────────────┘
+                                    │ inherited SCM_RIGHTS fd (zero host sockets)
+┌───────────────────────────────────▼─────────────────────────────────────┐
+│ SANDBOXED AGENT: `claude` + bash, git, python, cargo, stdio MCP servers │
+│  • Network: isolated Linux NetNS / macOS Seatbelt (no raw TCP/UDP/DNS)  │
+│  • Filesystem: writes confined to workspace + temp dir; `.git/config`,  │
+│    `~/.ssh`, `~/.aws`, `airlock.yaml` protected; isolated tool caches   │
+│  • Env: ONLY fake Ghost Tokens (`sk-ant-alghost-…`, `al_ghost_gh_…`)    │
+└─────────────────────────────────────────────────────────────────────────┘
+```
+
+### Core Capabilities
+
+| Capability | What It Does |
+| :--- | :--- |
+| **Ghost Credentials** | Injects fake OS-CSPRNG tokens (`al_ghost_…`) into the agent and swaps them for real secrets in flight *only* on approved hosts (including HTTP Basic Auth for `git`). Real secrets are never on disk or in child env, reflected secrets are scrubbed from responses, and sending a ghost token to an unapproved host triggers an instant kill (`exit 190`). |
+| **Dynamic Taint Lockdown** | Symmetric 4-state taint lattice (`CLEAN`, `PRIVATE_ONLY`, `UNTRUSTED_ONLY`, `LOCKED_DOWN`). Once private data and untrusted input mix, Airlock locks outbound traffic to an explicit allowlist and immediately revokes existing non-allowlisted connections/WebSockets. |
+| **Unbypassable OS Containment** | **Linux:** Unprivileged `CLONE_NEWUSER \| CLONE_NEWNET \| CLONE_NEWPID \| CLONE_NEWNS \| CLONE_NEWIPC`, inherited `SCM_RIGHTS` proxy bridge, fresh `/proc`, host socket/credential masking, **Landlock LSM** write confinement, and **seccomp-bpf**.<br>**macOS:** `sandbox-exec` Seatbelt profile locking egress to `localhost:<exact_proxy_port>` and blocking `mDNSResponder`, LaunchServices, AppleEvents, and Pasteboard. |
+| **Built for AI Agents** | Zero-buffer SSE/WebSocket streaming, separate LLM vs. external egress budgets, fail-closed remote **MCP JSON-RPC** inspection (batches, duplicate keys, gzip bodies, per-tool tainting), structured JSON `403` error guidance (stops retry loops), consecutive-deny circuit breaker (`exit 192`), `--audit` discovery mode, and `--json` logs. |
+| **Hardened L7 Proxy** | Mandatory TLS inside `CONNECT` (`CONNECT == SNI == Host`), resolve-once anti-SSRF IP validation blocking cloud metadata (`169.254.169.254`, `::ffff:169.254.169.254`, `fd00:ec2::254`), strict path canonicalization (`..`, `%2e`, `%2f` rejected), foreign API key rejection on trusted LLM hosts, and bounded timeouts everywhere. |
+
+---
 
 ## Quickstart
 
+### 1. Build from Source
+
+Requires Rust `1.85+` (Edition 2024). On Linux, kernel `>= 5.13` with unprivileged user namespaces is recommended.
+
 ```bash
-# Build
+git clone https://github.com/mehdignu/airlock.git
+cd airlock
 cargo build --release
+```
 
-# Generate a starter policy
+The single static binary is written to `./target/release/airlock`.
+
+### 2. Generate a Starter Policy
+
+```bash
 ./target/release/airlock init --preset claude-code -o airlock.yaml
+```
 
-# Run an agent in observe/audit mode first
+Available presets: `claude-code`, `codex`, `opencode`. See [airlock.example.yaml](./airlock.example.yaml) and [docs/POLICY_REFERENCE.md](./docs/POLICY_REFERENCE.md) for all options.
+
+### 3. Discover Traffic in Audit Mode (Optional)
+
+```bash
+export REAL_ANTHROPIC_API_KEY="sk-ant-..."
+export REAL_GITHUB_TOKEN="ghp_..."
+
 ./target/release/airlock run --policy ./airlock.yaml --audit -- claude
+```
 
-# Enforce policy
+`--audit` logs every host and would-be policy/taint denial (`AUDIT_WOULD_DENY`) while keeping hard Ghost Token leak protection and anti-SSRF enforcement active.
+
+### 4. Enforce Zero-Trust Mode
+
+```bash
 ./target/release/airlock run --policy ./airlock.yaml -- claude
 ```
 
+Need machine-readable logs for CI or an orchestrator agent? Add `--json`:
+
+```bash
+./target/release/airlock run --policy ./airlock.yaml --json -- <agent-cmd>
+```
+
+Emergency stop a running session from another terminal:
+
+```bash
+./target/release/airlock kill <session_id>
+```
+
+---
+
+## Exit Codes (For CI & Orchestrators)
+
+| Code | Meaning |
+| :--- | :--- |
+| `0` | Wrapped agent exited cleanly (`0`) |
+| `126` | Policy parse/validation error or invalid CLI configuration |
+| `127` | Target command failed to spawn |
+| `130` / `143` | Terminated by `SIGINT` / `SIGTERM` or `airlock kill` |
+| `190` | Killed by Airlock: **Ghost Credential leak detected** |
+| `191` | Killed by Airlock: **Autonomy budget exceeded** |
+| `192` | Killed by Airlock: **Retry-loop circuit breaker tripped** |
+| `193` | Killed by Airlock: **CONNECT/SNI/Host identity mismatch** |
+
+---
+
+## Verification & Quality Guarantees
+
+Airlock separates a pure, deterministic, `#![forbid(unsafe_code)]`, WASM-ready core (`airlock-core`) from the streaming proxy (`airlock-proxy`) and OS sandbox (`airlock-sandbox`):
+
+```bash
+# Run unit tests, proptest invariant suites, proxy MITM tests, and real Linux sandbox E2E tests
+cargo test --workspace
+
+# Run clippy & formatting gates
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+
+# Run mutation testing on core security modules
+cargo mutants -p airlock-core --file crates/airlock-core/src/taint.rs \
+  --file crates/airlock-core/src/budget.rs --file crates/airlock-core/src/engine.rs
+```
+
+---
+
 ## Documentation
 
-- [SPEC.md](./SPEC.md) — Formal Safety Invariants (`S1–S12`), Liveness Properties (`L1–L4`), Exit Codes, and Agent `403` Schema.
-- [airlock_project_plan.md](./airlock_project_plan.md) — Master Architecture, Threat Model, and Milestone Roadmap.
+- [SPEC.md](./SPEC.md) — Formal Safety Invariants (`S1–S12`), Liveness Properties (`L1–L4`), Exit Codes, and `403` Schema.
+- [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) — Deep dive into the sandbox, `SCM_RIGHTS` bridge, MITM proxy, taint lattice, and MCP inspection.
+- [docs/POLICY_REFERENCE.md](./docs/POLICY_REFERENCE.md) — Complete `airlock.yaml` schema, presets, and CLI reference.
+- [SECURITY.md](./SECURITY.md) — Threat model, security boundaries, and vulnerability reporting.
+- [CONTRIBUTING.md](./CONTRIBUTING.md) — Development setup and PR verification checklist.
+
+## License
+
+Licensed under the [Apache License, Version 2.0](./LICENSE).

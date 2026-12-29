@@ -1,0 +1,78 @@
+# Policy & CLI Reference
+
+## CLI Commands
+
+### `airlock run`
+```bash
+airlock run [OPTIONS] -- <COMMAND> [ARGS...]
+```
+
+| Flag | Description |
+| :--- | :--- |
+| `-p, --policy <PATH>` | Path to policy YAML file (defaults to `./airlock.yaml` if present). |
+| `--preset <PRESET>` | Built-in starter preset (`claude-code`, `codex`, `opencode`) when `--policy` is omitted. |
+| `--audit` | Observe-only mode: logs `AUDIT_WOULD_DENY` for policy/taint denials without blocking (Ghost Token leaks, identity mismatches, and anti-SSRF stay hard-blocked). |
+| `--json` | Emit newline-delimited JSON audit events to stderr (keeps agent stdout clean). |
+| `--no-sandbox` | Disable OS namespace/Seatbelt sandbox while keeping local MITM proxy, Ghost Credentials, taint tracking, and budgets active. |
+| `--allow-connect-port <PORT>` | Allow an additional HTTPS `CONNECT` port beyond default `443` (repeatable). |
+| `--task-id <ID>` | Attach a task identifier to session audit metadata. |
+
+### `airlock init`
+```bash
+airlock init --preset claude-code -o airlock.yaml
+```
+Generates a starter policy for `claude-code`, `codex`, or `opencode`.
+
+### `airlock kill`
+```bash
+airlock kill <SESSION_ID>
+```
+Connects to the host-only control socket for `<SESSION_ID>`, drops all active proxy streams, and `SIGKILL`s the entire child process tree.
+
+---
+
+## `airlock.yaml` Schema Reference
+
+### Top-Level Fields
+| Field | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `version` | `u32` | *(required)* | Must be `1`. |
+| `agent` | `string` | `"generic-agent"` | Agent label recorded in session audit logs. |
+| `preset` | `string?` | `null` | Optional preset (`claude-code`, `codex`, `opencode`) merged as baseline defaults. |
+| `initial_taint` | `enum` | `CLEAN` | Starting taint state (`CLEAN`, `PRIVATE_ONLY`, `UNTRUSTED_ONLY`, `LOCKED_DOWN`). Set `PRIVATE_ONLY` when running inside a private local git repo. |
+
+### `budget`
+| Field | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `max_requests` | `u64` | `500` | Maximum allowed requests per session (must be `> 0`). |
+| `max_external_egress_mb` | `u64` | `25` | Outbound body byte cap (MiB) for non-LLM external traffic. |
+| `max_llm_egress_mb` | `u64?` | `500` | Separate outbound byte cap (MiB) for `trusted_infra` LLM providers. |
+| `max_consecutive_denies` | `u32` | `8` | Trips retry-loop circuit breaker (`exit 192`) after `N` consecutive denials (`0` disables). |
+| `max_cost_usd` | `u64?` | `null` | Optional USD cost ceiling (reserved for token-usage telemetry). |
+
+### `secrets.<CHILD_ENV_NAME>`
+Never write real secret values in `airlock.yaml`. Reference only the host environment variable name (`source_env`):
+
+| Field | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `source_env` | `string` | *(required)* | Host env var read into RAM and stripped from the child process. |
+| `ghost_prefix` | `string` | `"al_ghost_"` | Prefix for generated ghost tokens (min 4 chars; can match SDK format prefixes like `sk-ant-alghost-`). |
+| `allowed_hosts` | `string[]` | *(required)* | Hosts/wildcards permitted to receive the swapped real secret. |
+| `allow_basic_auth` | `bool` | `false` | Enables Base64-decoded HTTP Basic Auth swapping (required for `git` HTTPS). |
+| `reject_foreign_credentials` | `bool` | `true` | Rejects requests on `allowed_hosts` carrying non-ghost `Authorization`/`x-api-key` headers (blocks attacker-key exfiltration through trusted APIs). |
+
+### `filesystem`
+| Field | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `writable` | `string[]` | `["./"]` | Directories writable inside the sandbox (in addition to Airlock's ephemeral session temp dir). |
+| `isolate_tool_caches` | `bool` | `true` | Redirects `CARGO_HOME`, `NPM_CONFIG_CACHE`, `PIP_CACHE_DIR`, `TMPDIR`, and `XDG_CACHE_HOME` into the ephemeral session dir. |
+| `deny_write` | `string[]` | `.git/config`, `.git/hooks`, `airlock.yaml`, `.envrc`, `.mcp.json`, `.vscode/tasks.json`, `.claude/settings.json` | Paths protected read-only (or masked) even inside the workspace. |
+| `deny_read` | `string[]` | `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `~/.netrc`, `~/.config/gh` | Host credential stores masked unreadable inside the sandbox. |
+
+### `rules`
+- **`trusted_infra`**: Hosts that do *not* taint the session and count against `max_llm_egress_mb`. Supports `host`, `path_prefix`, `methods`, and `require_secret`.
+- **`private_sources`**: Hosts/paths whose access marks `private_loaded = true`. Supports `allow_private_ip` (RFC1918/ULA) and `allow_loopback` (cloud metadata `169.254.0.0/16` is always forbidden).
+- **`package_registries`**: Always untrusted (`taints_as: UNTRUSTED`) and method-restricted (e.g., `methods: ["GET"]` to block `npm publish`/`cargo publish`).
+- **`untrusted_sources`**: External hosts (e.g., `host: "*"`) marking `untrusted_seen = true`.
+- **`mcp`**: Strict JSON-RPC 2.0 rules for remote MCP endpoints (`host`, `path_prefix`, `allow_tools`, `taint_tools_as_untrusted`, `deny_methods`, `deny_tools_on_lockdown`).
+- **`on_lockdown.allow`**: Explicit allowlist of `{ host, path_prefix, methods }` enforced once `LOCKED_DOWN` is active. Any unlisted host or method (including `GET`) is denied.

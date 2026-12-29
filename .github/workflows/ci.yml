@@ -5,29 +5,70 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  check-and-test:
+  fmt-and-lint:
+    name: Format, Clippy & Docs
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
       - name: Check formatting
         run: cargo fmt --all -- --check
-      - name: Clippy
+      - name: Clippy (all targets, deny warnings)
         run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Enable unprivileged userns for Linux sandbox E2E tests (Ubuntu 24.04 AppArmor)
+      - name: Rustdoc check
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --workspace --no-deps
+
+  test-linux:
+    name: Linux Tests & Adversarial Sandbox E2E
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Enable unprivileged userns for Linux sandbox E2E (Ubuntu 24.04 AppArmor)
         run: |
           if [ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
-      - name: Unit, property, and integration tests
-        run: cargo test --workspace
-      - name: Check airlock-core WASM target
-        run: |
-          rustup target add wasm32-unknown-unknown
-          cargo check -p airlock-core --target wasm32-unknown-unknown
+      - name: Run unit, property, proxy integration, and Linux sandbox E2E tests
+        run: cargo test --workspace --locked
+      - name: Verify release build
+        run: cargo build --release --locked -p airlock-cli
+
+  test-macos:
+    name: macOS Cross-Platform Check & Tests
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run workspace tests on macOS
+        run: cargo test --workspace --locked
+
+  wasm-check:
+    name: Core WASM Portability Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - name: Verify airlock-core compiles to wasm32-unknown-unknown
+        run: cargo check -p airlock-core --target wasm32-unknown-unknown --locked
