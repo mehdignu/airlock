@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use lru::LruCache;
 use rcgen::{
     BasicConstraints, Certificate, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa,
-    KeyPair, KeyUsagePurpose, SanType,
+    Issuer, KeyPair, KeyUsagePurpose, SanType,
 };
 use rustls::ServerConfig;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -36,7 +36,7 @@ pub enum CaError {
 /// `0600` temporary file that is automatically removed on `Drop` (SPEC L3).
 pub struct EphemeralCa {
     ca_cert: Certificate,
-    ca_key: KeyPair,
+    ca_issuer: Issuer<'static, KeyPair>,
     ca_cert_pem: String,
     bundle_path: PathBuf,
     leaf_cache: Mutex<LruCache<String, Arc<ServerConfig>>>,
@@ -63,6 +63,7 @@ impl EphemeralCa {
         let ca_key = KeyPair::generate()?;
         let ca_cert = params.self_signed(&ca_key)?;
         let ca_cert_pem = ca_cert.pem();
+        let ca_issuer = Issuer::new(params, ca_key);
 
         fs::create_dir_all(bundle_dir)?;
         let bundle_path = bundle_dir.join(format!("airlock-ca-{session_id}.pem"));
@@ -71,7 +72,7 @@ impl EphemeralCa {
         let cap = NonZeroUsize::new(LEAF_CACHE_CAPACITY).expect("non-zero cache capacity");
         Ok(Self {
             ca_cert,
-            ca_key,
+            ca_issuer,
             ca_cert_pem,
             bundle_path,
             leaf_cache: Mutex::new(LruCache::new(cap)),
@@ -110,7 +111,7 @@ impl EphemeralCa {
         }
 
         let leaf_key = KeyPair::generate()?;
-        let leaf_cert = params.signed_by(&leaf_key, &self.ca_cert, &self.ca_key)?;
+        let leaf_cert = params.signed_by(&leaf_key, &self.ca_issuer)?;
 
         let mut key_der_bytes = leaf_key.serialize_der();
         let priv_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der_bytes.clone()));
