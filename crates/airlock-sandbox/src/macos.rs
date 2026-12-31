@@ -53,7 +53,7 @@ pub fn generate_seatbelt_profile(
     // 3. Filesystem write confinement: deny all writes by default, allow only workspace + session tmp + tty/null.
     sb.push_str("; --- Filesystem Write Confinement (SPEC S11) ---\n");
     sb.push_str("(deny file-write*)\n");
-    sb.push_str("(allow file-write* (literal \"/dev/null\") (literal \"/dev/tty\") (subpath \"/dev/fd\"))\n");
+    sb.push_str("(allow file-write* (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/tty\") (subpath \"/dev/fd\"))\n");
     sb.push_str(&format!(
         "(allow file-write* (subpath \"{}\"))\n",
         escape_sb(&spec.workspace_dir.to_string_lossy())
@@ -64,13 +64,17 @@ pub fn generate_seatbelt_profile(
     ));
     for w in &spec.filesystem.writable {
         let resolved = resolve_against_workspace(w, &spec.workspace_dir, home);
-        sb.push_str(&format!(
-            "(allow file-write* (subpath \"{}\"))\n",
-            escape_sb(&resolved.to_string_lossy())
-        ));
+        if resolved != spec.workspace_dir && resolved != spec.session_tmp_dir {
+            sb.push_str(&format!(
+                "(allow file-write* (subpath \"{}\"))\n",
+                escape_sb(&resolved.to_string_lossy())
+            ));
+        }
     }
 
     // Explicitly re-deny protected workspace config/persistence files (Seatbelt last-match wins).
+    // Unlike Linux read-only bind mounts, Seatbelt blocks creating non-existent `deny_write` files
+    // (such as `.envrc` or `.mcp.json`) at the kernel level too.
     for denied in &spec.filesystem.deny_write {
         let resolved = resolve_against_workspace(denied, &spec.workspace_dir, home);
         sb.push_str(&format!(
@@ -78,6 +82,12 @@ pub fn generate_seatbelt_profile(
             escape_sb(&resolved.to_string_lossy()),
             escape_sb(&resolved.to_string_lossy())
         ));
+        if denied == "airlock.yaml" {
+            sb.push_str(&format!(
+                "(deny file-read* (literal \"{}\"))\n",
+                escape_sb(&resolved.to_string_lossy())
+            ));
+        }
     }
 
     // 4. Host credential store read denials.
@@ -99,12 +109,17 @@ fn resolve_against_workspace(
     workspace: &Path,
     home: Option<&str>,
 ) -> std::path::PathBuf {
+    let trimmed = entry.trim_end_matches('/');
+    if trimmed.is_empty() || trimmed == "." {
+        return workspace.to_path_buf();
+    }
     if entry.starts_with('~') {
-        expand_tilde(entry, home)
-    } else if Path::new(entry).is_absolute() {
-        std::path::PathBuf::from(entry)
+        expand_tilde(trimmed, home)
+    } else if Path::new(trimmed).is_absolute() {
+        std::path::PathBuf::from(trimmed)
     } else {
-        workspace.join(entry)
+        let rel = trimmed.strip_prefix("./").unwrap_or(trimmed);
+        workspace.join(rel)
     }
 }
 
@@ -122,12 +137,14 @@ mod tests {
         let spec = SandboxSpec {
             command: vec!["claude".into()],
             workspace_dir: "/Users/dev/my-repo".into(),
-            session_tmp_dir: "/tmp/airlock-123".into(),
-            ca_bundle_path: "/tmp/airlock-123/ca.pem".into(),
+            session_tmp_dir: "/private/tmp/airlock-123".into(),
+            ca_bundle_path: "/private/tmp/airlock-123/ca.pem".into(),
             proxy_auth_token: "tok".into(),
             filesystem: FilesystemConfig::default(),
             inject_env: vec![],
             strip_env_keys: vec![],
+            env_passthrough: vec![],
+            allow_degraded_sandbox: false,
         };
         let profile = generate_seatbelt_profile(49152, &spec, Some("/Users/dev"));
         assert!(profile.contains("(deny network*)"));
@@ -136,6 +153,7 @@ mod tests {
         assert!(profile.contains("com.apple.lsd"));
         assert!(profile.contains("com.apple.coreservices.appleevents"));
         assert!(profile.contains("/Users/dev/my-repo/.git/config"));
+        assert!(profile.contains("/Users/dev/my-repo/.envrc"));
         assert!(profile.contains("/Users/dev/.ssh"));
     }
 }

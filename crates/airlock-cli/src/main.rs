@@ -63,6 +63,11 @@ enum Commands {
         #[arg(long)]
         no_sandbox: bool,
 
+        /// Warn and continue if an OS sandbox hardening step (such as Landlock LSM or a
+        /// private `/tmp` mount) is unsupported on this kernel instead of failing closed.
+        #[arg(long)]
+        allow_degraded_sandbox: bool,
+
         /// Additional TCP ports permitted for HTTPS CONNECT (default: 443).
         #[arg(long = "allow-connect-port")]
         allow_connect_ports: Vec<u16>,
@@ -164,6 +169,7 @@ fn main() -> ExitCode {
                 audit,
                 json,
                 no_sandbox,
+                allow_degraded_sandbox,
                 allow_connect_ports,
                 task_id,
                 cmd,
@@ -174,6 +180,7 @@ fn main() -> ExitCode {
                     audit,
                     json,
                     no_sandbox,
+                    allow_degraded_sandbox,
                     allow_connect_ports,
                     task_id,
                     cmd,
@@ -229,6 +236,7 @@ async fn run_agent(
     audit: bool,
     json: bool,
     no_sandbox: bool,
+    allow_degraded_sandbox: bool,
     allow_connect_ports: Vec<u16>,
     task_id: String,
     cmd: Vec<String>,
@@ -277,11 +285,32 @@ async fn run_agent(
     };
 
     // 3. Create isolated ephemeral temp directory (`0700`) and ephemeral Root CA (SPEC S1, L3).
-    let session_tmp_dir = std::env::temp_dir().join(format!("airlock-session-{session_id}"));
-    if let Err(e) = fs::create_dir_all(&session_tmp_dir) {
-        eprintln!("[airlock] failed to create session temp dir: {e}");
-        return 126;
-    }
+    //    On Linux prefer `/tmp` so `session_tmp_dir` never lands inside `$XDG_RUNTIME_DIR`
+    //    (`/run/user/<uid>`), which is unconditionally masked inside the sandbox.
+    let session_tmp_dir = {
+        let dir_name = format!("airlock-session-{session_id}");
+        let candidate = if cfg!(target_os = "linux") && Path::new("/tmp").is_dir() {
+            let p = Path::new("/tmp").join(&dir_name);
+            if fs::create_dir_all(&p).is_ok() {
+                p
+            } else {
+                let fallback = std::env::temp_dir().join(&dir_name);
+                if let Err(e) = fs::create_dir_all(&fallback) {
+                    eprintln!("[airlock] failed to create session temp dir: {e}");
+                    return 126;
+                }
+                fallback
+            }
+        } else {
+            let fallback = std::env::temp_dir().join(&dir_name);
+            if let Err(e) = fs::create_dir_all(&fallback) {
+                eprintln!("[airlock] failed to create session temp dir: {e}");
+                return 126;
+            }
+            fallback
+        };
+        fs::canonicalize(&candidate).unwrap_or(candidate)
+    };
     let _ = fs::set_permissions(&session_tmp_dir, fs::Permissions::from_mode(0o700));
     let _tmp_guard = SessionTempGuard(session_tmp_dir.clone());
 
@@ -338,8 +367,12 @@ async fn run_agent(
         );
     }
 
-    let workspace_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let persistence_before = PersistenceSnapshot::capture(&workspace_dir);
+    let workspace_dir = std::env::current_dir()
+        .ok()
+        .and_then(|p| fs::canonicalize(&p).ok().or(Some(p)))
+        .unwrap_or_else(|| PathBuf::from("."));
+    let persistence_before =
+        PersistenceSnapshot::capture(&workspace_dir, &policy.filesystem.deny_write);
 
     let sandbox_spec = SandboxSpec {
         command: cmd.clone(),
@@ -350,10 +383,12 @@ async fn run_agent(
         filesystem: policy.filesystem.clone(),
         inject_env,
         strip_env_keys,
+        env_passthrough: policy.env.passthrough.clone(),
+        allow_degraded_sandbox,
     };
 
     // 5. Launch child inside OS sandbox (or direct TCP proxy when `--no-sandbox`).
-    let exit_code = if !no_sandbox && cfg!(target_os = "linux") {
+    let mut exit_code = if !no_sandbox && cfg!(target_os = "linux") {
         #[cfg(target_os = "linux")]
         {
             run_linux_sandboxed(&sandbox_spec, Arc::clone(&state)).await
@@ -366,7 +401,30 @@ async fn run_agent(
         run_tcp_backed(&sandbox_spec, Arc::clone(&state), !no_sandbox).await
     };
 
-    // 6. Post-run persistence audit warning if build/CI files changed during LOCKED_DOWN (SPEC S11).
+    // 6. Immediately quarantine/remove any previously non-existent `deny_write` persistence
+    //    files created during the session (e.g. `.envrc`, `.mcp.json`, `.vscode/tasks.json`,
+    //    `.claude/settings.json`, `airlock.yaml`) before returning control to the user's shell (SPEC S11).
+    let quarantined = persistence_before.quarantine_created_deny_write(&session_id);
+    if !quarantined.is_empty() {
+        for item in &quarantined {
+            match &item.quarantined_to {
+                Some(dest) => eprintln!(
+                    "[airlock] SECURITY VIOLATION: sandboxed agent created protected deny_write path '{}'; quarantined to '{}' before exiting.",
+                    item.original.display(),
+                    dest.display()
+                ),
+                None => eprintln!(
+                    "[airlock] SECURITY VIOLATION: sandboxed agent created protected deny_write path '{}'; removed before exiting.",
+                    item.original.display()
+                ),
+            }
+        }
+        if !(190..=193).contains(&exit_code) {
+            exit_code = 194;
+        }
+    }
+
+    // 7. Post-run persistence audit warning if build/CI files changed during LOCKED_DOWN (SPEC S11).
     let final_sess = state.session_snapshot();
     if final_sess.taint_state.is_locked_down() {
         let changed = persistence_before.diff_modified();
@@ -565,8 +623,8 @@ fn map_child_exit_status(status: std::process::ExitStatus, kill_reason: KillReas
         return airlock_code;
     }
     let raw = status.code().unwrap_or(1);
-    // Avoid confusing child exit codes with reserved Airlock security kill codes 190..=193 (SPEC Section 4).
-    if (190..=193).contains(&raw) { 1 } else { raw }
+    // Avoid confusing child exit codes with reserved Airlock security kill/violation codes 190..=194 (SPEC Section 4).
+    if (190..=194).contains(&raw) { 1 } else { raw }
 }
 
 fn load_policy(policy_path: Option<&Path>, preset: Option<AgentPreset>) -> Result<PolicyConfig> {

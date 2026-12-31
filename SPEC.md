@@ -11,6 +11,7 @@ Every change to `airlock-core`, `airlock-proxy`, `airlock-sandbox`, or `airlock-
 ### S1 — Zero Secret Leakage
 - A real secret value MUST NEVER be transmitted to any host outside its configured `allowed_hosts`.
 - Real secret values MUST NEVER appear in child process environments, CLI stdout/stderr, `--json` audit streams, HTTP `403` bodies, or files on disk.
+- Child environments use an **allowlist-by-default** model: only safe baseline locale/terminal/toolchain variables plus variables explicitly listed in `env.passthrough` (excluding dangerous host IPC/loader vars and secret source vars) are forwarded to the child process.
 - Real secret values and the ephemeral Root CA private key MUST be held only in host RAM and zeroized on drop (`zeroize`).
 - Any response body or `Location` header returned by an allowed host containing a real secret value (raw, URL-encoded, or Base64-encoded) MUST be scrubbed back to the ghost token / `[REDACTED]` before reaching the sandboxed child.
 - Any request carrying a ghost token (raw, URL-encoded, Base64, Basic Auth, or hex-encoded) to a host NOT in `allowed_hosts` MUST immediately return `Deny { code: GhostTokenLeak, trigger_kill: true }`.
@@ -63,12 +64,14 @@ Every change to `airlock-core`, `airlock-proxy`, `airlock-sandbox`, or `airlock-
 - Streaming request egress bytes MUST be accounted and enforced **per chunk** as bytes arrive, aborting the upstream stream immediately if the cap is exceeded.
 
 ### S11 — Filesystem, Cache & Host-IPC Confinement
-- On Linux (Landlock LSM + `CLONE_NEWNS` + `CLONE_NEWIPC` + minimal `seccomp-bpf`) and macOS (Seatbelt):
+- On Linux (Landlock LSM ABI v6 + `CLONE_NEWNS` + `CLONE_NEWIPC` + minimal `seccomp-bpf`) and macOS (Seatbelt):
+  - Sandbox hardening **fails closed** by default if critical mount isolation or Landlock enforcement (`RulesetStatus::NotEnforced`) cannot be applied, unless the user explicitly passes `--allow-degraded-sandbox` or `--no-sandbox`.
   - Writes are confined to the workspace directory and Airlock's isolated ephemeral session temp directory.
-  - Writes to `.git/config`, `.git/hooks`, `airlock.yaml`, `.envrc`, `.mcp.json`, `.vscode/tasks.json`, and `.claude/settings.json` are denied by default.
+  - On Linux, host `/tmp`, `/dev/shm`, and `/var/tmp` are replaced with fresh private `tmpfs` mounts (preserving only `workspace_dir` if it resides under `/tmp`), eliminating access to host Unix sockets (`tmux`, X11, `ssh-agent`, VS Code IPC) alongside Landlock ABI v6 abstract-socket/signal scoping.
+  - Writes to `.git/config`, `.git/hooks`, `airlock.yaml`, `.envrc`, `.mcp.json`, `.vscode/tasks.json`, and `.claude/settings.json` are denied by default (kernel-blocked on macOS Seatbelt and for existing paths via read-only bind-mounts on Linux; on Linux, any previously non-existent `deny_write` path created during the session is atomically quarantined/removed before returning control to the user's shell, exiting with code `194`).
   - Reads of `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `~/.netrc`, and `~/.config/gh` are denied by default.
   - Tool caches (`CARGO_HOME`, `NPM_CONFIG_CACHE`, `PIP_CACHE_DIR`, `TMPDIR`, `XDG_CACHE_HOME`) are redirected into the ephemeral session temp directory so host caches cannot be poisoned.
-  - Host IPC sockets (`docker.sock`, `systemd-resolved`, D-Bus, X11/Wayland, `$SSH_AUTH_SOCK`, macOS `mDNSResponder`, LaunchServices, AppleEvents, Pasteboard) are masked or blocked.
+  - Host IPC sockets (`docker.sock`, `podman`, `containerd`, `/run/user/<uid>`, `systemd-resolved`, D-Bus, X11/Wayland, `$SSH_AUTH_SOCK`, `$TMUX`, macOS `mDNSResponder`, LaunchServices, AppleEvents, Pasteboard) are masked or blocked.
 
 ### S12 — Control-Plane Privilege Separation & Policy Integrity (Milestone 4)
 - Remote control-plane tokens are role-separated (`enforcer` vs. `approver`); an `enforcer` token MUST NOT be permitted to approve `RequireApproval` decisions or reset session taint.
@@ -124,8 +127,9 @@ Every change to `airlock-core`, `airlock-proxy`, `airlock-sandbox`, or `airlock-
 | `191` | Terminated by Airlock: Autonomy budget exceeded (`S4`). |
 | `192` | Terminated by Airlock: Consecutive-deny retry-loop circuit breaker tripped (`S4`). |
 | `193` | Terminated by Airlock: Protocol identity mismatch / sandbox tampering detected (`S6`/`S8`). |
+| `194` | Security violation on exit: Sandboxed agent created a previously non-existent `deny_write` persistence path (e.g. `.envrc`, `.mcp.json`); file was quarantined/removed before exit (`S11`). |
 
-*(If the child itself exits with a code in `190..=193` without Airlock tripping a kill switch, Airlock preserves `1` and logs the child's raw exit code in `--json` metadata so orchestrators never confuse child exit codes with Airlock kill reasons.)*
+*(If the child itself exits with a code in `190..=194` without Airlock tripping a kill switch, Airlock preserves `1` and logs the child's raw exit code in `--json` metadata so orchestrators never confuse child exit codes with Airlock kill reasons.)*
 
 ---
 

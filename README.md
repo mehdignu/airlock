@@ -46,10 +46,10 @@ a single prompt injection can silently steal keys or exfiltrate source code. Tra
 
 | Capability | What It Does |
 | :--- | :--- |
-| **Ghost Credentials** | Injects fake OS-CSPRNG tokens (`al_ghost_…`) into the agent and swaps them for real secrets in flight *only* on approved hosts (including HTTP Basic Auth for `git`). Real secrets are never on disk or in child env, reflected secrets are scrubbed from responses, and sending a ghost token to an unapproved host triggers an instant kill (`exit 190`). |
+| **Ghost Credentials & Clean Env** | Uses an **allowlist-by-default** child environment (blocking unlisted host API keys/tokens automatically), injects fake OS-CSPRNG tokens (`al_ghost_…`) into the agent, and swaps them for real secrets in flight *only* on approved hosts (including HTTP Basic Auth for `git`). Real secrets are never on disk or in child env, reflected secrets are scrubbed from responses, and sending a ghost token to an unapproved host triggers an instant kill (`exit 190`). |
 | **Dynamic Taint Lockdown** | Symmetric 4-state taint lattice (`CLEAN`, `PRIVATE_ONLY`, `UNTRUSTED_ONLY`, `LOCKED_DOWN`). Once private data and untrusted input mix, Airlock locks outbound traffic to an explicit allowlist and immediately revokes existing non-allowlisted connections/WebSockets. |
-| **Unbypassable OS Containment** | **Linux:** Unprivileged `CLONE_NEWUSER \| CLONE_NEWNET \| CLONE_NEWPID \| CLONE_NEWNS \| CLONE_NEWIPC`, inherited `SCM_RIGHTS` proxy bridge, fresh `/proc`, host socket/credential masking, **Landlock LSM** write confinement, and **seccomp-bpf**.<br>**macOS:** `sandbox-exec` Seatbelt profile locking egress to `localhost:<exact_proxy_port>` and blocking `mDNSResponder`, LaunchServices, AppleEvents, and Pasteboard. |
-| **Built for AI Agents** | Zero-buffer SSE/WebSocket streaming, separate LLM vs. external egress budgets, fail-closed remote **MCP JSON-RPC** inspection (batches, duplicate keys, gzip bodies, per-tool tainting), structured JSON `403` error guidance (stops retry loops), consecutive-deny circuit breaker (`exit 192`), `--audit` discovery mode, and `--json` logs. |
+| **Fail-Closed OS Containment** | **Linux:** Unprivileged `CLONE_NEWUSER \| CLONE_NEWNET \| CLONE_NEWPID \| CLONE_NEWNS \| CLONE_NEWIPC`, inherited `SCM_RIGHTS` proxy bridge, fresh private `/tmp`, `/dev/shm`, `/var/tmp`, and `/proc` mounts (blocking host `tmux`/X11/`ssh-agent`/IPC sockets), `/run/user/<uid>` & credential masking, fail-closed **Landlock LSM ABI v6** (write confinement + abstract-socket/signal scoping), post-run quarantine of newly created `deny_write` persistence files (`exit 194`), and **seccomp-bpf**.<br>**macOS:** `sandbox-exec` Seatbelt profile locking egress to `localhost:<exact_proxy_port>` and blocking `mDNSResponder`, LaunchServices, AppleEvents, Pasteboard, and kernel-level `deny_write` file creation. |
+| **Built for AI Agents** | Zero-buffer SSE/WebSocket streaming, separate LLM vs. external egress budgets, `silent_deny` for noisy background telemetry, fail-closed remote **MCP JSON-RPC** inspection (batches, duplicate keys, gzip bodies, per-tool tainting), structured JSON `403` error guidance (stops retry loops), consecutive-deny circuit breaker (`exit 192`), `--audit` discovery mode, and `--json` logs. |
 | **Hardened L7 Proxy** | Mandatory TLS inside `CONNECT` (`CONNECT == SNI == Host`), resolve-once anti-SSRF IP validation blocking cloud metadata (`169.254.169.254`, `::ffff:169.254.169.254`, `fd00:ec2::254`), strict path canonicalization (`..`, `%2e`, `%2f` rejected), foreign API key rejection on trusted LLM hosts, and bounded timeouts everywhere. |
 
 ---
@@ -119,6 +119,7 @@ Emergency stop a running session from another terminal:
 | `191` | Killed by Airlock: **Autonomy budget exceeded** |
 | `192` | Killed by Airlock: **Retry-loop circuit breaker tripped** |
 | `193` | Killed by Airlock: **CONNECT/SNI/Host identity mismatch** |
+| `194` | Security violation on exit: **Newly created `deny_write` persistence file quarantined** |
 
 ---
 

@@ -7,7 +7,12 @@ budget:
   max_requests: 500
   max_external_egress_mb: 25
   max_llm_egress_mb: 500
-  max_consecutive_denies: 8
+  max_consecutive_denies: 15
+
+# Allowlist-by-default child environment: only safe baseline locale/terminal/toolchain
+# vars plus explicit entries here pass through (real host secrets are never forwarded).
+env:
+  passthrough: []
 
 secrets:
   ANTHROPIC_API_KEY:
@@ -46,6 +51,9 @@ rules:
     - host: "api.anthropic.com"
       path_prefix: "/v1/messages"
       require_secret: "ANTHROPIC_API_KEY"
+    - host: "api.anthropic.com"
+      path_prefix: "/api/"
+      require_secret: "ANTHROPIC_API_KEY"
     - host: "api.openai.com"
       path_prefix: "/v1/responses"
 
@@ -59,14 +67,25 @@ rules:
 
   package_registries:
     - host: "crates.io"
-      methods: ["GET"]
+      methods: ["GET", "HEAD"]
+      taints_as: UNTRUSTED
+    - host: "index.crates.io"
+      methods: ["GET", "HEAD"]
+      taints_as: UNTRUSTED
+    - host: "static.crates.io"
+      methods: ["GET", "HEAD"]
       taints_as: UNTRUSTED
     - host: "registry.npmjs.org"
-      methods: ["GET"]
+      methods: ["GET", "HEAD"]
       taints_as: UNTRUSTED
 
   untrusted_sources:
     - host: "*"
+
+  # Noisy background telemetry denied cleanly without tainting or tripping the retry circuit breaker.
+  silent_deny:
+    - host: "statsig.anthropic.com"
+    - host: "*.ingest.sentry.io"
 
   mcp:
     - host: "mcp.internal.dev"
@@ -80,9 +99,20 @@ rules:
       - host: "api.anthropic.com"
         path_prefix: "/v1/messages"
         methods: ["POST", "GET"]
+      - host: "api.anthropic.com"
+        path_prefix: "/api/"
+        methods: ["POST", "GET"]
       - host: "api.openai.com"
         path_prefix: "/v1/responses"
         methods: ["POST", "GET"]
       - host: "api.github.com"
         path_prefix: "/repos/my-org/"
         methods: ["GET"]
+      - host: "crates.io"
+        methods: ["GET", "HEAD"]
+      - host: "index.crates.io"
+        methods: ["GET", "HEAD"]
+      - host: "static.crates.io"
+        methods: ["GET", "HEAD"]
+      - host: "registry.npmjs.org"
+        methods: ["GET", "HEAD"]

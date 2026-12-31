@@ -8,12 +8,13 @@
 
 #![cfg(target_os = "linux")]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::CString;
 use std::fs::{self, File};
 use std::io::{IoSlice, IoSliceMut, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
@@ -23,8 +24,9 @@ use std::thread;
 
 use landlock::{
     ABI, Access, AccessFs, PathBeneath, PathFd, Ruleset, RulesetAttr, RulesetCreatedAttr,
+    RulesetStatus, Scope,
 };
-use nix::mount::{MsFlags, mount};
+use nix::mount::{MntFlags, MsFlags, mount, umount2};
 use nix::sched::{CloneFlags, unshare};
 use nix::sys::signal::{Signal, kill};
 use nix::sys::socket::{
@@ -300,153 +302,365 @@ fn run_namespace_pid1(bridge_fd: RawFd, spec: &SandboxSpec) -> Result<i32, Linux
     }
 }
 
+fn fail_or_degrade(
+    allow_degraded: bool,
+    context: &str,
+    err: impl std::fmt::Display,
+) -> Result<(), LinuxSandboxError> {
+    if allow_degraded {
+        eprintln!(
+            "[airlock-sandbox] WARNING: {context} failed ({err}); continuing because --allow-degraded-sandbox was set."
+        );
+        Ok(())
+    } else {
+        Err(LinuxSandboxError::Setup(format!(
+            "{context} failed: {err} (pass --allow-degraded-sandbox or --no-sandbox to explicitly opt out)"
+        )))
+    }
+}
+
+fn resolve_sandbox_path(entry: &str, workspace_dir: &Path, home: Option<&str>) -> PathBuf {
+    if entry.starts_with('~') {
+        expand_tilde(entry, home)
+    } else if Path::new(entry).is_absolute() {
+        PathBuf::from(entry)
+    } else {
+        workspace_dir.join(entry)
+    }
+}
+
 fn setup_mount_namespace(spec: &SandboxSpec) -> Result<(), LinuxSandboxError> {
-    // Prevent mount propagation back to host namespace.
-    let _ = mount(
+    // Prevent mount propagation back to host namespace (ALWAYS fail closed).
+    mount(
         None::<&str>,
         "/",
         None::<&str>,
         MsFlags::MS_REC | MsFlags::MS_PRIVATE,
         None::<&str>,
-    );
+    )
+    .map_err(|e| LinuxSandboxError::Setup(format!("MS_PRIVATE on /: {e}")))?;
 
-    // Mount fresh `/proc` reflecting only our isolated PID namespace (blocks host `/proc/<airlock>`).
-    // Fallback via a temporary mountpoint handles kernels where `/proc` has locked submounts.
-    if mount(
+    // 1. Overmount `/tmp` with a fresh private `tmpfs`, hiding all host `/tmp` sockets
+    //    (tmux, X11, ssh-agent, vscode-ipc, airlock-control, etc.) while preserving
+    //    `workspace_dir` (if under `/tmp`), `session_tmp_dir`, and the ephemeral CA bundle.
+    if let Err(e) = mount_private_tmp(spec) {
+        fail_or_degrade(spec.allow_degraded_sandbox, "private /tmp tmpfs mount", e)?;
+    }
+
+    // 2. Overmount `/dev/shm` and `/var/tmp` with fresh private `tmpfs` instances.
+    if Path::new("/dev/shm").is_dir()
+        && let Err(e) = mount(
+            Some("tmpfs"),
+            "/dev/shm",
+            Some("tmpfs"),
+            MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC,
+            Some("size=64m,mode=1777"),
+        )
+    {
+        fail_or_degrade(
+            spec.allow_degraded_sandbox,
+            "private /dev/shm tmpfs mount",
+            e,
+        )?;
+    }
+    if Path::new("/var/tmp").is_dir()
+        && !spec.workspace_dir.starts_with("/var/tmp")
+        && !spec.session_tmp_dir.starts_with("/var/tmp")
+        && let Err(e) = mount(
+            Some("tmpfs"),
+            "/var/tmp",
+            Some("tmpfs"),
+            MsFlags::MS_NOSUID | MsFlags::MS_NODEV,
+            Some("size=128m,mode=1777"),
+        )
+    {
+        fail_or_degrade(
+            spec.allow_degraded_sandbox,
+            "private /var/tmp tmpfs mount",
+            e,
+        )?;
+    }
+
+    // 3. Mount fresh `/proc` reflecting only our isolated PID namespace (blocks host `/proc/<airlock>`).
+    //    Fallback via a temporary mountpoint handles kernels where `/proc` has locked submounts.
+    let proc_mounted = mount(
         Some("proc"),
         "/proc",
         Some("proc"),
         MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC,
         None::<&str>,
     )
-    .is_err()
-    {
-        let tmp_proc = spec.session_tmp_dir.join(".airlock-proc");
-        let _ = fs::create_dir_all(&tmp_proc);
-        if mount(
+    .or_else(|_| {
+        let tmp_proc = Path::new("/tmp/.airlock-proc");
+        let _ = fs::create_dir_all(tmp_proc);
+        mount(
             Some("proc"),
-            &tmp_proc,
+            tmp_proc,
             Some("proc"),
             MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC,
             None::<&str>,
+        )?;
+        mount(
+            Some(tmp_proc),
+            "/proc",
+            None::<&str>,
+            MsFlags::MS_BIND | MsFlags::MS_REC,
+            None::<&str>,
         )
-        .is_ok()
-        {
-            let _ = mount(
-                Some(&tmp_proc),
-                "/proc",
-                None::<&str>,
-                MsFlags::MS_BIND | MsFlags::MS_REC,
-                None::<&str>,
-            );
-        }
+    });
+    if let Err(e) = proc_mounted {
+        fail_or_degrade(spec.allow_degraded_sandbox, "isolated /proc mount", e)?;
     }
 
-    // Empty read-only tmpfs directory used to mask sensitive host directories.
-    let empty_mask_dir = spec.session_tmp_dir.join(".airlock-mask");
-    let _ = fs::create_dir_all(&empty_mask_dir);
-    let _ = mount(
+    // 4. Empty read-only `mode=0000` tmpfs directory placed outside `session_tmp_dir`
+    //    (in private `/tmp`, which Landlock keeps read-only) used to mask host directories.
+    let empty_mask_dir = PathBuf::from("/tmp/.airlock-mask");
+    fs::create_dir_all(&empty_mask_dir)?;
+    if let Err(e) = mount(
         Some("tmpfs"),
         &empty_mask_dir,
         Some("tmpfs"),
-        MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC,
+        MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC | MsFlags::MS_RDONLY,
         Some("size=4k,mode=0000"),
-    );
+    ) {
+        fail_or_degrade(spec.allow_degraded_sandbox, "empty mask tmpfs mount", e)?;
+    }
 
-    // Mask host IPC sockets, resolvers, and Airlock's own host-only control dir (SPEC S6, S11).
+    // 5. Mask host IPC sockets, container daemons, `/run/user/<uid>`, resolvers,
+    //    Airlock's host-only control dir, and `deny_read` credential stores (SPEC S6, S11).
     let uid = getuid().as_raw();
-    let mut mask_paths: Vec<PathBuf> = vec![
+    let mut raw_mask_paths: Vec<PathBuf> = vec![
         PathBuf::from("/var/run/docker.sock"),
         PathBuf::from("/run/docker.sock"),
+        PathBuf::from("/run/docker"),
+        PathBuf::from("/run/podman"),
+        PathBuf::from("/run/containerd"),
+        PathBuf::from("/run/crio"),
         PathBuf::from("/run/systemd/resolve"),
         PathBuf::from("/run/dbus"),
         PathBuf::from("/var/run/dbus"),
         PathBuf::from("/var/run/nscd"),
+        PathBuf::from(format!("/run/user/{uid}")),
+        PathBuf::from(format!("/var/run/user/{uid}")),
         std::env::temp_dir().join(format!("airlock-control-{uid}")),
         PathBuf::from(format!("/tmp/airlock-control-{uid}")),
     ];
-    if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR") {
-        let xdg_path = PathBuf::from(xdg);
-        if xdg_path != spec.session_tmp_dir && !spec.session_tmp_dir.starts_with(&xdg_path) {
-            mask_paths.push(xdg_path);
+    if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR")
+        && !xdg.is_empty()
+    {
+        raw_mask_paths.push(PathBuf::from(xdg));
+    }
+
+    let home = std::env::var("HOME").ok();
+    for entry in &spec.filesystem.deny_read {
+        raw_mask_paths.push(expand_tilde(entry, home.as_deref()));
+    }
+
+    let mut canonical_masks: BTreeSet<PathBuf> = BTreeSet::new();
+    for p in raw_mask_paths {
+        match fs::canonicalize(&p) {
+            Ok(c) => {
+                if c == spec.session_tmp_dir
+                    || spec.session_tmp_dir.starts_with(&c)
+                    || c == spec.workspace_dir
+                    || spec.workspace_dir.starts_with(&c)
+                {
+                    continue;
+                }
+                canonical_masks.insert(c);
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+                ) => {}
+            Err(e) => {
+                fail_or_degrade(
+                    spec.allow_degraded_sandbox,
+                    &format!("inspect mask target '{}'", p.display()),
+                    e,
+                )?;
+            }
         }
     }
 
-    // Mask host credential directories/files (`deny_read`, SPEC S11).
-    let home = std::env::var("HOME").ok();
-    for entry in &spec.filesystem.deny_read {
-        mask_paths.push(expand_tilde(entry, home.as_deref()));
-    }
-
-    for p in mask_paths {
-        mask_path(&p, &empty_mask_dir);
-    }
-
-    // Protect sensitive workspace files (`deny_write`, SPEC S11):
-    // bind-mount read-only (or mask `airlock.yaml` completely if present).
-    for entry in &spec.filesystem.deny_write {
-        let target = if entry.starts_with('~') {
-            expand_tilde(entry, home.as_deref())
-        } else if Path::new(entry).is_absolute() {
-            PathBuf::from(entry)
+    let mut masked_so_far: Vec<PathBuf> = Vec::new();
+    for p in canonical_masks {
+        if masked_so_far.iter().any(|parent| p.starts_with(parent)) {
+            continue;
+        }
+        if let Err(e) = mask_path(&p, &empty_mask_dir) {
+            fail_or_degrade(
+                spec.allow_degraded_sandbox,
+                &format!("mask host path '{}'", p.display()),
+                e,
+            )?;
         } else {
-            spec.workspace_dir.join(entry)
-        };
+            masked_so_far.push(p);
+        }
+    }
+
+    // 6. Protect existing sensitive workspace files (`deny_write`, SPEC S11):
+    //    bind-mount read-only (or mask `airlock.yaml` completely if present).
+    //    Non-existent `deny_write` paths cannot be bind-mounted on Linux and are enforced
+    //    via post-run quarantine + exit code 194 in `airlock-cli`.
+    for entry in &spec.filesystem.deny_write {
+        let target = resolve_sandbox_path(entry, &spec.workspace_dir, home.as_deref());
         if !target.exists() {
             continue;
         }
-        if entry == "airlock.yaml" {
-            mask_path(&target, &empty_mask_dir);
+        let res = if entry == "airlock.yaml" {
+            mask_path(&target, &empty_mask_dir)
         } else {
-            make_path_readonly_bind(&target);
+            make_path_readonly_bind(&target)
+        };
+        if let Err(e) = res {
+            fail_or_degrade(
+                spec.allow_degraded_sandbox,
+                &format!("protect deny_write path '{}'", target.display()),
+                e,
+            )?;
         }
     }
 
     Ok(())
 }
 
-fn mask_path(target: &Path, empty_mask_dir: &Path) {
-    let Ok(meta) = fs::symlink_metadata(target) else {
-        return;
+/// Replaces host `/tmp` with a fresh private `tmpfs` while preserving `workspace_dir`
+/// (if located under `/tmp`), `session_tmp_dir`, and the ephemeral CA bundle.
+fn mount_private_tmp(spec: &SandboxSpec) -> Result<(), LinuxSandboxError> {
+    if !Path::new("/tmp").is_dir() {
+        return Ok(());
+    }
+    let ca_bundle_bytes = fs::read(&spec.ca_bundle_path)?;
+
+    let new_tmp = spec.session_tmp_dir.join(".airlock-new-tmp");
+    fs::create_dir_all(&new_tmp)?;
+    mount(
+        Some("tmpfs"),
+        &new_tmp,
+        Some("tmpfs"),
+        MsFlags::MS_NOSUID | MsFlags::MS_NODEV,
+        Some("size=512m,mode=1777"),
+    )?;
+
+    let home = std::env::var("HOME").ok();
+    let mut preserved_tmp_dirs: Vec<PathBuf> = Vec::new();
+    if let Ok(rel) = spec.workspace_dir.strip_prefix("/tmp")
+        && !rel.as_os_str().is_empty()
+    {
+        preserved_tmp_dirs.push(spec.workspace_dir.clone());
+    }
+    for w in &spec.filesystem.writable {
+        let resolved = resolve_sandbox_path(w, &spec.workspace_dir, home.as_deref());
+        if let Ok(rel) = resolved.strip_prefix("/tmp")
+            && !rel.as_os_str().is_empty()
+            && !preserved_tmp_dirs
+                .iter()
+                .any(|existing| resolved.starts_with(existing))
+            && resolved.is_dir()
+        {
+            preserved_tmp_dirs.push(resolved);
+        }
+    }
+
+    for dir in &preserved_tmp_dirs {
+        if let Ok(rel) = dir.strip_prefix("/tmp") {
+            let staged = new_tmp.join(rel);
+            fs::create_dir_all(&staged)?;
+            mount(
+                Some(dir),
+                &staged,
+                None::<&str>,
+                MsFlags::MS_BIND | MsFlags::MS_REC,
+                None::<&str>,
+            )?;
+        }
+    }
+
+    if let Ok(rel) = spec.session_tmp_dir.strip_prefix("/tmp")
+        && !rel.as_os_str().is_empty()
+    {
+        let staged_sess = new_tmp.join(rel);
+        fs::create_dir_all(&staged_sess)?;
+        fs::set_permissions(&staged_sess, fs::Permissions::from_mode(0o700))?;
+    }
+    if let Ok(rel) = spec.ca_bundle_path.strip_prefix("/tmp")
+        && !rel.as_os_str().is_empty()
+    {
+        let staged_ca = new_tmp.join(rel);
+        if let Some(parent) = staged_ca.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&staged_ca, &ca_bundle_bytes)?;
+        fs::set_permissions(&staged_ca, fs::Permissions::from_mode(0o600))?;
+    }
+
+    mount(
+        Some(&new_tmp),
+        "/tmp",
+        None::<&str>,
+        MsFlags::MS_BIND | MsFlags::MS_REC,
+        None::<&str>,
+    )?;
+
+    if !spec.session_tmp_dir.starts_with("/tmp") {
+        let _ = umount2(&new_tmp, MntFlags::MNT_DETACH);
+        let _ = fs::remove_dir(&new_tmp);
+    }
+
+    // Re-anchor current working directory inside the new mount namespace.
+    std::env::set_current_dir(&spec.workspace_dir)?;
+    Ok(())
+}
+
+fn mask_path(target: &Path, empty_mask_dir: &Path) -> Result<(), LinuxSandboxError> {
+    let meta = match fs::metadata(target) {
+        Ok(m) => m,
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            return Ok(());
+        }
+        Err(e) => return Err(LinuxSandboxError::Io(e)),
     };
     let src: &Path = if meta.is_dir() {
         empty_mask_dir
     } else {
         Path::new("/dev/null")
     };
-    if mount(
+    mount(
         Some(src),
         target,
         None::<&str>,
         MsFlags::MS_BIND,
         None::<&str>,
-    )
-    .is_ok()
-    {
-        let flags = existing_locked_mount_flags(target)
-            | MsFlags::MS_BIND
-            | MsFlags::MS_REMOUNT
-            | MsFlags::MS_RDONLY;
-        let _ = mount(None::<&str>, target, None::<&str>, flags, None::<&str>);
-    }
+    )?;
+    let flags = existing_locked_mount_flags(target)
+        | MsFlags::MS_BIND
+        | MsFlags::MS_REMOUNT
+        | MsFlags::MS_RDONLY;
+    mount(None::<&str>, target, None::<&str>, flags, None::<&str>)?;
+    Ok(())
 }
 
-fn make_path_readonly_bind(target: &Path) {
-    if mount(
+fn make_path_readonly_bind(target: &Path) -> Result<(), LinuxSandboxError> {
+    mount(
         Some(target),
         target,
         None::<&str>,
         MsFlags::MS_BIND | MsFlags::MS_REC,
         None::<&str>,
-    )
-    .is_ok()
-    {
-        let flags = existing_locked_mount_flags(target)
-            | MsFlags::MS_BIND
-            | MsFlags::MS_REMOUNT
-            | MsFlags::MS_RDONLY;
-        let _ = mount(None::<&str>, target, None::<&str>, flags, None::<&str>);
-    }
+    )?;
+    let flags = existing_locked_mount_flags(target)
+        | MsFlags::MS_BIND
+        | MsFlags::MS_REMOUNT
+        | MsFlags::MS_RDONLY;
+    mount(None::<&str>, target, None::<&str>, flags, None::<&str>)?;
+    Ok(())
 }
 
 /// Preserves existing locked mount flags (e.g. `MS_NOSUID`, `MS_NODEV`, `MS_NOEXEC`) required
@@ -583,48 +797,60 @@ fn spawn_bidirectional_splice(tcp: TcpStream, unix: StdUnixStream, active: Arc<A
     });
 }
 
-/// Applies Landlock LSM rules restricting filesystem writes strictly to `workspace_dir` +
-/// `session_tmp_dir` + `/dev/null` + `/dev/tty` + `/dev/pts` while permitting read-only access
-/// to `/` (sensitive paths are already masked inside our mount namespace) (SPEC S11).
+/// Applies Landlock LSM rules (ABI v6 with filesystem write confinement + abstract Unix socket
+/// and signal scoping) restricting writes strictly to `workspace_dir` + `session_tmp_dir` +
+/// `/dev/{null,zero,tty,pts}` while permitting read-only access to `/` (sensitive paths are
+/// already masked inside our mount namespace). Fails closed if the kernel does not enforce
+/// Landlock unless `--allow-degraded-sandbox` is set (SPEC S11).
 fn apply_landlock(spec: &SandboxSpec) -> Result<(), LinuxSandboxError> {
-    let abi = ABI::V5;
+    let abi = ABI::V6;
     let mut ruleset = Ruleset::default()
         .handle_access(AccessFs::from_all(abi))
         .map_err(|e| LinuxSandboxError::Setup(format!("landlock ruleset init: {e}")))?
+        .scope(Scope::from_all(abi))
+        .map_err(|e| LinuxSandboxError::Setup(format!("landlock scope init: {e}")))?
         .create()
         .map_err(|e| LinuxSandboxError::Setup(format!("landlock ruleset create: {e}")))?;
 
     // Read-only access across `/` (host credentials/sockets are masked via CLONE_NEWNS).
-    if let Ok(root_fd) = PathFd::new("/") {
+    let root_fd = PathFd::new("/")
+        .map_err(|e| LinuxSandboxError::Setup(format!("landlock open '/': {e}")))?;
+    ruleset = ruleset
+        .add_rule(PathBeneath::new(root_fd, AccessFs::from_read(abi)))
+        .map_err(|e| LinuxSandboxError::Setup(format!("landlock root read rule: {e}")))?;
+
+    // Required writable roots (workspace & ephemeral session temp dir).
+    let required_writable = [&spec.workspace_dir, &spec.session_tmp_dir];
+    for path in required_writable {
+        let fd = PathFd::new(path).map_err(|e| {
+            LinuxSandboxError::Setup(format!("landlock open '{}': {e}", path.display()))
+        })?;
         ruleset = ruleset
-            .add_rule(PathBeneath::new(root_fd, AccessFs::from_read(abi)))
-            .map_err(|e| LinuxSandboxError::Setup(format!("landlock root read rule: {e}")))?;
+            .add_rule(PathBeneath::new(fd, AccessFs::from_all(abi)))
+            .map_err(|e| {
+                LinuxSandboxError::Setup(format!(
+                    "landlock write rule for '{}': {e}",
+                    path.display()
+                ))
+            })?;
     }
 
-    // Write access ONLY to workspace, session temp dir, and standard terminal/null devices.
+    // Optional terminal/null devices and extra user-configured writable paths.
     let home = std::env::var("HOME").ok();
-    let mut writable_paths: Vec<PathBuf> = vec![
-        spec.workspace_dir.clone(),
-        spec.session_tmp_dir.clone(),
+    let mut optional_writable: Vec<PathBuf> = vec![
         PathBuf::from("/dev/null"),
         PathBuf::from("/dev/zero"),
         PathBuf::from("/dev/tty"),
         PathBuf::from("/dev/pts"),
     ];
     for w in &spec.filesystem.writable {
-        let p = if w.starts_with('~') {
-            expand_tilde(w, home.as_deref())
-        } else if Path::new(w).is_absolute() {
-            PathBuf::from(w)
-        } else {
-            spec.workspace_dir.join(w)
-        };
-        if !writable_paths.contains(&p) {
-            writable_paths.push(p);
+        let p = resolve_sandbox_path(w, &spec.workspace_dir, home.as_deref());
+        if p != spec.workspace_dir && p != spec.session_tmp_dir && !optional_writable.contains(&p) {
+            optional_writable.push(p);
         }
     }
 
-    for path in writable_paths {
+    for path in optional_writable {
         if let Ok(fd) = PathFd::new(&path) {
             ruleset = ruleset
                 .add_rule(PathBeneath::new(fd, AccessFs::from_all(abi)))
@@ -637,9 +863,18 @@ fn apply_landlock(spec: &SandboxSpec) -> Result<(), LinuxSandboxError> {
         }
     }
 
-    ruleset
+    let status = ruleset
         .restrict_self()
         .map_err(|e| LinuxSandboxError::Setup(format!("landlock restrict_self: {e}")))?;
+
+    if matches!(status.ruleset, RulesetStatus::NotEnforced) {
+        fail_or_degrade(
+            spec.allow_degraded_sandbox,
+            "Landlock LSM kernel enforcement (CONFIG_SECURITY_LANDLOCK)",
+            "kernel returned RulesetStatus::NotEnforced",
+        )?;
+    }
+
     Ok(())
 }
 

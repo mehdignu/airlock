@@ -24,8 +24,8 @@ pub use path::{
     validate_and_canonicalize_path,
 };
 pub use policy::{
-    AgentPreset, BudgetConfig, FilesystemConfig, HostRule, LockdownConfig, McpRule, PolicyConfig,
-    PolicyError, RulesConfig, SecretRule,
+    AgentPreset, BudgetConfig, EnvConfig, FilesystemConfig, HostRule, LockdownConfig, McpRule,
+    PolicyConfig, PolicyError, RulesConfig, SecretRule,
 };
 pub use secret::{SecretBinding, SecretValue, SecretVault, generate_ghost_token};
 pub use taint::{TaintKind, TaintState};

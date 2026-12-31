@@ -161,6 +161,7 @@ async fn test_ghost_swap_response_scrub_alt_svc_strip_and_proxy_auth() {
         preset: None,
         initial_taint: TaintState::Clean,
         budget: BudgetConfig::default(),
+        env: Default::default(),
         secrets,
         filesystem: FilesystemConfig::default(),
         rules: RulesConfig {
@@ -245,6 +246,7 @@ async fn test_ghost_leak_to_unapproved_host_triggers_instant_kill() {
         preset: None,
         initial_taint: TaintState::Clean,
         budget: BudgetConfig::default(),
+        env: Default::default(),
         secrets,
         filesystem: FilesystemConfig::default(),
         rules: RulesConfig {
@@ -286,6 +288,7 @@ async fn test_ssrf_blocks_metadata_and_loopback_by_default() {
         preset: None,
         initial_taint: TaintState::Clean,
         budget: BudgetConfig::default(),
+        env: Default::default(),
         secrets: BTreeMap::new(),
         filesystem: FilesystemConfig::default(),
         rules: RulesConfig {
@@ -316,6 +319,7 @@ async fn test_mcp_gzip_batch_smuggling_is_blocked() {
         preset: None,
         initial_taint: TaintState::PrivateOnly,
         budget: BudgetConfig::default(),
+        env: Default::default(),
         secrets: BTreeMap::new(),
         filesystem: FilesystemConfig::default(),
         rules: RulesConfig {
@@ -415,6 +419,7 @@ async fn test_https_mitm_and_host_mismatch_kills_session() {
         preset: None,
         initial_taint: TaintState::Clean,
         budget: BudgetConfig::default(),
+        env: Default::default(),
         secrets: BTreeMap::new(),
         filesystem: FilesystemConfig::default(),
         rules: RulesConfig {
@@ -560,6 +565,7 @@ async fn test_sse_zero_buffer_streaming() {
         preset: None,
         initial_taint: TaintState::Clean,
         budget: BudgetConfig::default(),
+        env: Default::default(),
         secrets: BTreeMap::new(),
         filesystem: FilesystemConfig::default(),
         rules: RulesConfig {

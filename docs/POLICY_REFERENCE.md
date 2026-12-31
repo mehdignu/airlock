@@ -14,6 +14,7 @@ airlock run [OPTIONS] -- <COMMAND> [ARGS...]
 | `--audit` | Observe-only mode: logs `AUDIT_WOULD_DENY` for policy/taint denials without blocking (Ghost Token leaks, identity mismatches, and anti-SSRF stay hard-blocked). |
 | `--json` | Emit newline-delimited JSON audit events to stderr (keeps agent stdout clean). |
 | `--no-sandbox` | Disable OS namespace/Seatbelt sandbox while keeping local MITM proxy, Ghost Credentials, taint tracking, and budgets active. |
+| `--allow-degraded-sandbox` | Warn and continue instead of failing closed if the host kernel lacks Landlock LSM or private mount support. |
 | `--allow-connect-port <PORT>` | Allow an additional HTTPS `CONNECT` port beyond default `443` (repeatable). |
 | `--task-id <ID>` | Attach a task identifier to session audit metadata. |
 
@@ -47,8 +48,15 @@ Connects to the host-only control socket for `<SESSION_ID>`, drops all active pr
 | `max_requests` | `u64` | `500` | Maximum allowed requests per session (must be `> 0`). |
 | `max_external_egress_mb` | `u64` | `25` | Outbound body byte cap (MiB) for non-LLM external traffic. |
 | `max_llm_egress_mb` | `u64?` | `500` | Separate outbound byte cap (MiB) for `trusted_infra` LLM providers. |
-| `max_consecutive_denies` | `u32` | `8` | Trips retry-loop circuit breaker (`exit 192`) after `N` consecutive denials (`0` disables). |
+| `max_consecutive_denies` | `u32` | `15` | Trips retry-loop circuit breaker (`exit 192`) after `N` consecutive denials (`0` disables). |
 | `max_cost_usd` | `u64?` | `null` | Optional USD cost ceiling (reserved for token-usage telemetry). |
+
+### `env`
+Airlock uses an **allowlist-by-default** child environment: only safe baseline POSIX/locale/terminal/toolchain variables plus entries listed here pass through. Dangerous host IPC/loader variables (`SSH_AUTH_SOCK`, `DOCKER_HOST`, `TMUX`, `LD_PRELOAD`, etc.) and secret `source_env` variables are always stripped even if listed here.
+
+| Field | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `passthrough` | `string[]` | `[]` | Additional non-secret host environment variables to forward into the sandboxed child (e.g., `NODE_ENV`, `RUSTFLAGS`). |
 
 ### `secrets.<CHILD_ENV_NAME>`
 Never write real secret values in `airlock.yaml`. Reference only the host environment variable name (`source_env`):
@@ -74,5 +82,6 @@ Never write real secret values in `airlock.yaml`. Reference only the host enviro
 - **`private_sources`**: Hosts/paths whose access marks `private_loaded = true`. Supports `allow_private_ip` (RFC1918/ULA) and `allow_loopback` (cloud metadata `169.254.0.0/16` is always forbidden).
 - **`package_registries`**: Always untrusted (`taints_as: UNTRUSTED`) and method-restricted (e.g., `methods: ["GET"]` to block `npm publish`/`cargo publish`).
 - **`untrusted_sources`**: External hosts (e.g., `host: "*"`) marking `untrusted_seen = true`.
+- **`silent_deny`**: Noisy background telemetry hosts (e.g., `statsig.anthropic.com`, `*.ingest.sentry.io`) denied cleanly with `403 SILENT_TELEMETRY_DENIED` without tainting the session or incrementing `consecutive_denies` (Ghost Token leaks to these hosts still trigger instant kill `190`).
 - **`mcp`**: Strict JSON-RPC 2.0 rules for remote MCP endpoints (`host`, `path_prefix`, `allow_tools`, `taint_tools_as_untrusted`, `deny_methods`, `deny_tools_on_lockdown`).
-- **`on_lockdown.allow`**: Explicit allowlist of `{ host, path_prefix, methods }` enforced once `LOCKED_DOWN` is active. Any unlisted host or method (including `GET`) is denied.
+- **`on_lockdown.allow`**: Explicit allowlist of `{ host, path_prefix, methods }` enforced once `LOCKED_DOWN` is active. Starter presets include read-only `GET`/`HEAD` package registries here so dependency installs continue cleanly under `initial_taint: PRIVATE_ONLY` while blocking exfiltration and writes. Any unlisted host or method is denied.

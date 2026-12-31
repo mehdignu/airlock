@@ -40,11 +40,22 @@ pub struct PolicyConfig {
     #[serde(default)]
     pub budget: BudgetConfig,
     #[serde(default)]
+    pub env: EnvConfig,
+    #[serde(default)]
     pub secrets: BTreeMap<String, SecretRule>,
     #[serde(default)]
     pub filesystem: FilesystemConfig,
     #[serde(default)]
     pub rules: RulesConfig,
+}
+
+/// Controls which host environment variables are permitted into the sandboxed child.
+/// Airlock uses an allowlist-by-default model: only safe baseline locale/terminal vars
+/// plus variables explicitly listed here pass through (SPEC S1, S11).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct EnvConfig {
+    #[serde(default)]
+    pub passthrough: Vec<String>,
 }
 
 fn default_agent_name() -> String {
@@ -72,7 +83,7 @@ fn default_max_external_egress_mb() -> u64 {
     25
 }
 fn default_max_consecutive_denies() -> u32 {
-    8
+    15
 }
 
 impl Default for BudgetConfig {
@@ -186,6 +197,10 @@ pub struct RulesConfig {
     pub package_registries: Vec<HostRule>,
     #[serde(default)]
     pub untrusted_sources: Vec<HostRule>,
+    /// Telemetry / noisy background hosts denied cleanly with 403 without tainting
+    /// the session or incrementing `consecutive_denies`.
+    #[serde(default)]
+    pub silent_deny: Vec<HostRule>,
     #[serde(default)]
     pub mcp: Vec<McpRule>,
     #[serde(default)]
@@ -290,6 +305,7 @@ impl PolicyConfig {
             preset: Some(preset),
             initial_taint: TaintState::PrivateOnly,
             budget: BudgetConfig::default(),
+            env: EnvConfig::default(),
             secrets: BTreeMap::new(),
             filesystem: FilesystemConfig::default(),
             rules: RulesConfig::default(),
@@ -299,45 +315,100 @@ impl PolicyConfig {
     }
 
     fn apply_preset_defaults(&mut self, preset: AgentPreset) {
-        let llm_hosts: Vec<(&str, &str, &str, &str, &str)> = match preset {
-            AgentPreset::ClaudeCode => vec![(
-                "api.anthropic.com",
-                "/v1/messages",
-                "ANTHROPIC_API_KEY",
-                "REAL_ANTHROPIC_API_KEY",
-                "sk-ant-alghost-",
-            )],
-            AgentPreset::Codex => vec![(
-                "api.openai.com",
-                "/v1/responses",
-                "OPENAI_API_KEY",
-                "REAL_OPENAI_API_KEY",
-                "sk-alghost-",
-            )],
+        let is_blank_template = self.secrets.is_empty() && self.rules.untrusted_sources.is_empty();
+
+        // Populate starter secret stubs when generating a fresh preset via `airlock init`.
+        if is_blank_template {
+            let secret_stubs: Vec<(&str, &str, &str, Vec<&str>, bool)> = match preset {
+                AgentPreset::ClaudeCode => vec![
+                    (
+                        "ANTHROPIC_API_KEY",
+                        "REAL_ANTHROPIC_API_KEY",
+                        "sk-ant-alghost-",
+                        vec!["api.anthropic.com"],
+                        false,
+                    ),
+                    (
+                        "GITHUB_TOKEN",
+                        "REAL_GITHUB_TOKEN",
+                        "al_ghost_gh_",
+                        vec!["api.github.com", "github.com"],
+                        true,
+                    ),
+                ],
+                AgentPreset::Codex => vec![
+                    (
+                        "OPENAI_API_KEY",
+                        "REAL_OPENAI_API_KEY",
+                        "sk-alghost-",
+                        vec!["api.openai.com"],
+                        false,
+                    ),
+                    (
+                        "GITHUB_TOKEN",
+                        "REAL_GITHUB_TOKEN",
+                        "al_ghost_gh_",
+                        vec!["api.github.com", "github.com"],
+                        true,
+                    ),
+                ],
+                AgentPreset::OpenCode => vec![
+                    (
+                        "ANTHROPIC_API_KEY",
+                        "REAL_ANTHROPIC_API_KEY",
+                        "sk-ant-alghost-",
+                        vec!["api.anthropic.com"],
+                        false,
+                    ),
+                    (
+                        "OPENAI_API_KEY",
+                        "REAL_OPENAI_API_KEY",
+                        "sk-alghost-",
+                        vec!["api.openai.com"],
+                        false,
+                    ),
+                    (
+                        "GITHUB_TOKEN",
+                        "REAL_GITHUB_TOKEN",
+                        "al_ghost_gh_",
+                        vec!["api.github.com", "github.com"],
+                        true,
+                    ),
+                ],
+            };
+            for (env_name, source_env, ghost_prefix, hosts, allow_basic_auth) in secret_stubs {
+                self.secrets.insert(
+                    env_name.to_string(),
+                    SecretRule {
+                        source_env: source_env.to_string(),
+                        ghost_prefix: ghost_prefix.to_string(),
+                        allowed_hosts: hosts.into_iter().map(String::from).collect(),
+                        allow_basic_auth,
+                        reject_foreign_credentials: true,
+                    },
+                );
+            }
+        }
+
+        let llm_endpoints: Vec<(&str, &str, &str)> = match preset {
+            AgentPreset::ClaudeCode => vec![
+                ("api.anthropic.com", "/v1/messages", "ANTHROPIC_API_KEY"),
+                ("api.anthropic.com", "/api/", "ANTHROPIC_API_KEY"),
+            ],
+            AgentPreset::Codex => vec![
+                ("api.openai.com", "/v1/responses", "OPENAI_API_KEY"),
+                ("api.openai.com", "/v1/chat/completions", "OPENAI_API_KEY"),
+            ],
             AgentPreset::OpenCode => vec![
-                (
-                    "api.anthropic.com",
-                    "/v1/messages",
-                    "ANTHROPIC_API_KEY",
-                    "REAL_ANTHROPIC_API_KEY",
-                    "sk-ant-alghost-",
-                ),
-                (
-                    "api.openai.com",
-                    "/v1/responses",
-                    "OPENAI_API_KEY",
-                    "REAL_OPENAI_API_KEY",
-                    "sk-alghost-",
-                ),
+                ("api.anthropic.com", "/v1/messages", "ANTHROPIC_API_KEY"),
+                ("api.openai.com", "/v1/responses", "OPENAI_API_KEY"),
             ],
         };
 
-        for (host, path_prefix, env_name, source_env, ghost_prefix) in llm_hosts {
-            let has_trusted = self
-                .rules
-                .trusted_infra
-                .iter()
-                .any(|r| r.host.eq_ignore_ascii_case(host));
+        for (host, path_prefix, env_name) in llm_endpoints {
+            let has_trusted = self.rules.trusted_infra.iter().any(|r| {
+                r.host.eq_ignore_ascii_case(host) && r.path_prefix.as_deref() == Some(path_prefix)
+            });
             if !has_trusted {
                 self.rules.trusted_infra.push(HostRule {
                     host: host.to_string(),
@@ -351,12 +422,9 @@ impl PolicyConfig {
                     ..Default::default()
                 });
             }
-            let has_lockdown = self
-                .rules
-                .on_lockdown
-                .allow
-                .iter()
-                .any(|r| r.host.eq_ignore_ascii_case(host));
+            let has_lockdown = self.rules.on_lockdown.allow.iter().any(|r| {
+                r.host.eq_ignore_ascii_case(host) && r.path_prefix.as_deref() == Some(path_prefix)
+            });
             if !has_lockdown {
                 self.rules.on_lockdown.allow.push(HostRule {
                     host: host.to_string(),
@@ -365,19 +433,54 @@ impl PolicyConfig {
                     ..Default::default()
                 });
             }
-            // Only populate secret stub when generating a clean preset template via `default_for_preset`
-            if self.secrets.is_empty() && self.rules.untrusted_sources.is_empty() {
-                self.secrets.insert(
-                    env_name.to_string(),
-                    SecretRule {
-                        source_env: source_env.to_string(),
-                        ghost_prefix: ghost_prefix.to_string(),
-                        allowed_hosts: vec![host.to_string()],
-                        allow_basic_auth: false,
-                        reject_foreign_credentials: true,
-                    },
-                );
+        }
+
+        // Silent-deny noisy background telemetry so interactive coding agents don't trip
+        // the retry-loop circuit breaker on harmless analytics pings.
+        if matches!(preset, AgentPreset::ClaudeCode | AgentPreset::OpenCode) {
+            for telemetry_host in ["statsig.anthropic.com", "*.ingest.sentry.io"] {
+                if !self
+                    .rules
+                    .silent_deny
+                    .iter()
+                    .any(|r| r.host.eq_ignore_ascii_case(telemetry_host))
+                {
+                    self.rules.silent_deny.push(HostRule {
+                        host: telemetry_host.to_string(),
+                        ..Default::default()
+                    });
+                }
             }
+        }
+
+        // When generating a blank starter template (`airlock init`), include read-only package
+        // registries in both `package_registries` and `on_lockdown.allow` so `npm`/`cargo`/`pip`
+        // installs work out of the box even with `initial_taint: PRIVATE_ONLY`.
+        if is_blank_template {
+            for reg in [
+                "registry.npmjs.org",
+                "crates.io",
+                "index.crates.io",
+                "static.crates.io",
+                "pypi.org",
+                "files.pythonhosted.org",
+            ] {
+                self.rules.package_registries.push(HostRule {
+                    host: reg.to_string(),
+                    methods: vec!["GET".to_string(), "HEAD".to_string()],
+                    taints_as: Some(TaintKind::Untrusted),
+                    ..Default::default()
+                });
+                self.rules.on_lockdown.allow.push(HostRule {
+                    host: reg.to_string(),
+                    methods: vec!["GET".to_string(), "HEAD".to_string()],
+                    ..Default::default()
+                });
+            }
+            self.rules.untrusted_sources.push(HostRule {
+                host: "*".to_string(),
+                ..Default::default()
+            });
         }
     }
 
@@ -411,6 +514,7 @@ impl PolicyConfig {
             .chain(&self.rules.private_sources)
             .chain(&self.rules.package_registries)
             .chain(&self.rules.untrusted_sources)
+            .chain(&self.rules.silent_deny)
             .chain(&self.rules.on_lockdown.allow)
         {
             if let Some(prefix) = &rule.path_prefix {
@@ -457,5 +561,46 @@ rules:
       path_prefix: "/repos/../secret"
 "#;
         assert!(PolicyConfig::from_yaml(bad_prefix).is_err());
+    }
+
+    #[test]
+    fn claude_code_preset_includes_github_secret_registries_and_silent_deny() {
+        let cfg = PolicyConfig::default_for_preset(AgentPreset::ClaudeCode);
+        cfg.validate().expect("preset policy must validate");
+        assert!(cfg.secrets.contains_key("ANTHROPIC_API_KEY"));
+        assert!(cfg.secrets.contains_key("GITHUB_TOKEN"));
+        assert_eq!(cfg.budget.max_consecutive_denies, 15);
+        assert!(
+            cfg.rules
+                .trusted_infra
+                .iter()
+                .any(|r| r.host == "api.anthropic.com" && r.path_prefix.as_deref() == Some("/api/"))
+        );
+        assert!(
+            cfg.rules
+                .silent_deny
+                .iter()
+                .any(|r| r.host == "statsig.anthropic.com")
+        );
+        assert!(
+            cfg.rules
+                .on_lockdown
+                .allow
+                .iter()
+                .any(|r| r.host == "registry.npmjs.org" && r.methods.iter().any(|m| m == "GET"))
+        );
+    }
+
+    #[test]
+    fn parses_env_passthrough_yaml() {
+        let yaml = r#"
+version: 1
+env:
+  passthrough:
+    - NODE_ENV
+    - RUSTFLAGS
+"#;
+        let cfg = PolicyConfig::from_yaml(yaml).unwrap();
+        assert_eq!(cfg.env.passthrough, vec!["NODE_ENV", "RUSTFLAGS"]);
     }
 }

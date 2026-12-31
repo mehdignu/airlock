@@ -5,7 +5,8 @@ use std::path::PathBuf;
 use airlock_core::FilesystemConfig;
 use serde::{Deserialize, Serialize};
 
-/// Sensitive host environment variables always stripped before spawning the sandboxed agent (SPEC S11).
+/// Sensitive host environment variables always stripped before spawning the sandboxed agent,
+/// even if explicitly listed in `env.passthrough` (SPEC S11).
 pub const DANGEROUS_HOST_ENV_VARS: &[&str] = &[
     "SSH_AUTH_SOCK",
     "SSH_AGENT_PID",
@@ -16,10 +17,74 @@ pub const DANGEROUS_HOST_ENV_VARS: &[&str] = &[
     "DOCKER_HOST",
     "PODMAN_HOST",
     "KUBECONFIG",
+    "TMUX",
+    "TMUX_PANE",
+    "LD_PRELOAD",
+    "LD_LIBRARY_PATH",
+    "DYLD_INSERT_LIBRARIES",
+    "DYLD_LIBRARY_PATH",
     "NO_PROXY",
     "no_proxy",
     "ALL_PROXY",
     "all_proxy",
+];
+
+/// Baseline non-secret host environment variables allowed into the sandboxed child by default.
+/// Everything else is stripped unless explicitly listed in `policy.env.passthrough` (SPEC S1, S11).
+pub const SAFE_PASSTHROUGH_ENV_VARS: &[&str] = &[
+    // POSIX / shell / terminal
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "TERM",
+    "COLORTERM",
+    "TERM_PROGRAM",
+    "TERM_PROGRAM_VERSION",
+    "COLUMNS",
+    "LINES",
+    // Locale / timezone / editor
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "LC_COLLATE",
+    "LC_MESSAGES",
+    "LC_MONETARY",
+    "LC_NUMERIC",
+    "LC_TIME",
+    "TZ",
+    "EDITOR",
+    "VISUAL",
+    "PAGER",
+    "__CF_USER_TEXT_ENCODING",
+    // Color / CLI formatting
+    "NO_COLOR",
+    "FORCE_COLOR",
+    "CLICOLOR",
+    "CLICOLOR_FORCE",
+    // Non-runtime XDG paths & tool caches (cache vars are overridden when isolate_tool_caches=true)
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
+    "XDG_CACHE_HOME",
+    "TMPDIR",
+    "CARGO_HOME",
+    "NPM_CONFIG_CACHE",
+    "PIP_CACHE_DIR",
+    // Non-secret language toolchain paths
+    "RUSTUP_HOME",
+    "RUST_BACKTRACE",
+    "RUST_LOG",
+    "GOPATH",
+    "GOROOT",
+    "VIRTUAL_ENV",
+    "CONDA_DEFAULT_ENV",
+    "NVM_DIR",
+    "PYENV_ROOT",
+    "HOMEBREW_PREFIX",
+    "HOMEBREW_CELLAR",
+    "HOMEBREW_REPOSITORY",
 ];
 
 /// Complete specification passed from host `airlock run` into the OS sandbox initializer.
@@ -35,6 +100,13 @@ pub struct SandboxSpec {
     pub inject_env: Vec<(String, String)>,
     /// Real secret source env names stripped from the child environment.
     pub strip_env_keys: Vec<String>,
+    /// Additional host env var names explicitly permitted into the child (`policy.env.passthrough`).
+    #[serde(default)]
+    pub env_passthrough: Vec<String>,
+    /// If true, warn and continue when an OS sandbox hardening step (e.g. Landlock or a mount)
+    /// is unsupported by the host kernel. Default is false (fail closed).
+    #[serde(default)]
+    pub allow_degraded_sandbox: bool,
 }
 
 /// Expands a leading `~/` against the current `HOME` directory.
@@ -52,7 +124,7 @@ pub fn expand_tilde(path: &str, home: Option<&str>) -> PathBuf {
     PathBuf::from(path)
 }
 
-/// Builds the full sanitized environment variable list for the sandboxed agent process.
+/// Builds the sanitized allowlist-by-default environment variable list for the sandboxed agent process.
 pub fn build_child_env(
     spec: &SandboxSpec,
     proxy_port: u16,
@@ -61,9 +133,12 @@ pub fn build_child_env(
     let mut env: Vec<(String, String)> = parent_env
         .into_iter()
         .filter(|(k, _)| {
-            !DANGEROUS_HOST_ENV_VARS
-                .iter()
-                .any(|d| d.eq_ignore_ascii_case(k))
+            let allowed_by_policy = SAFE_PASSTHROUGH_ENV_VARS.contains(&k.as_str())
+                || spec.env_passthrough.iter().any(|p| p == k);
+            allowed_by_policy
+                && !DANGEROUS_HOST_ENV_VARS
+                    .iter()
+                    .any(|d| d.eq_ignore_ascii_case(k))
                 && !spec.strip_env_keys.iter().any(|s| s == k)
                 && !spec.inject_env.iter().any(|(ik, _)| ik == k)
                 && !matches!(
@@ -145,4 +220,67 @@ pub fn build_child_env(
     }
 
     env
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn child_env_uses_allowlist_and_blocks_unlisted_host_secrets() {
+        let tmp = std::env::temp_dir().join(format!("airlock-cfg-test-{}", std::process::id()));
+        let spec = SandboxSpec {
+            command: vec!["claude".into()],
+            workspace_dir: "/workspace".into(),
+            session_tmp_dir: tmp.clone(),
+            ca_bundle_path: tmp.join("ca.pem"),
+            proxy_auth_token: "tok123".into(),
+            filesystem: FilesystemConfig::default(),
+            inject_env: vec![("ANTHROPIC_API_KEY".into(), "sk-ant-alghost-abc".into())],
+            strip_env_keys: vec!["REAL_ANTHROPIC_API_KEY".into()],
+            env_passthrough: vec![
+                "NODE_ENV".into(),
+                // Dangerous & stripped vars MUST still be denied even if listed here:
+                "SSH_AUTH_SOCK".into(),
+                "REAL_ANTHROPIC_API_KEY".into(),
+            ],
+            allow_degraded_sandbox: false,
+        };
+
+        let parent = vec![
+            ("PATH".into(), "/usr/bin:/bin".into()),
+            ("HOME".into(), "/home/dev".into()),
+            ("NODE_ENV".into(), "development".into()),
+            ("REAL_ANTHROPIC_API_KEY".into(), "sk-ant-REAL".into()),
+            ("REAL_GITHUB_TOKEN".into(), "ghp_UNLISTED_REAL".into()),
+            ("OPENAI_API_KEY".into(), "sk-UNLISTED_OPENAI".into()),
+            ("AWS_SECRET_ACCESS_KEY".into(), "aws_secret".into()),
+            ("SSH_AUTH_SOCK".into(), "/tmp/ssh-123/agent.1".into()),
+            ("TMUX".into(), "/tmp/tmux-1000/default,123,0".into()),
+        ];
+
+        let child = build_child_env(&spec, 45678, parent);
+        let has = |k: &str| child.iter().any(|(ck, _)| ck == k);
+        let get = |k: &str| {
+            child
+                .iter()
+                .find(|(ck, _)| ck == k)
+                .map(|(_, v)| v.as_str())
+        };
+
+        assert_eq!(get("PATH"), Some("/usr/bin:/bin"));
+        assert_eq!(get("HOME"), Some("/home/dev"));
+        assert_eq!(get("NODE_ENV"), Some("development"));
+        assert_eq!(get("ANTHROPIC_API_KEY"), Some("sk-ant-alghost-abc"));
+
+        // Unlisted host secrets & dangerous IPC vars MUST be stripped!
+        assert!(!has("REAL_ANTHROPIC_API_KEY"));
+        assert!(!has("REAL_GITHUB_TOKEN"));
+        assert!(!has("OPENAI_API_KEY"));
+        assert!(!has("AWS_SECRET_ACCESS_KEY"));
+        assert!(!has("SSH_AUTH_SOCK"));
+        assert!(!has("TMUX"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

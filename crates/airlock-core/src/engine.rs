@@ -84,6 +84,7 @@ pub enum DenyCode {
     HostNotAllowed,
     MethodNotAllowed,
     McpDenied,
+    SilentTelemetryDenied,
     LockdownDenied,
     BudgetExceeded,
     RetryLoopCircuitBreaker,
@@ -269,6 +270,30 @@ pub fn evaluate(
 
     // 6. Classify request against rules.
     let method = req.method.to_ascii_uppercase();
+
+    // 6.0. Silent telemetry suppression: return clean 403 without tainting the session
+    //      or incrementing `consecutive_denies` (runs AFTER kill, identity, ghost leak,
+    //      path validation, and foreign-credential checks).
+    if let Some(rule) = policy
+        .rules
+        .silent_deny
+        .iter()
+        .find(|r| r.matches(&normalized_host, &canonical_path, &method))
+    {
+        return EvaluationOutcome {
+            decision: deny(
+                DenyCode::SilentTelemetryDenied,
+                format!("rules.silent_deny[{}]", rule.host),
+                format!(
+                    "Host '{normalized_host}' is suppressed by silent_deny (denied without tainting session or incrementing retry circuit breaker)."
+                ),
+                false,
+            ),
+            next_session: next,
+            revoke_active_non_lockdown: false,
+        };
+    }
+
     let mut matched_rule: Option<String> = None;
     let mut egress_class = EgressClass::External;
     let mut taint_kind = TaintKind::None;
@@ -830,5 +855,100 @@ mod tests {
             },
         );
         assert!(!out2.revoke_active_non_lockdown);
+    }
+
+    #[test]
+    fn silent_deny_does_not_taint_or_trip_circuit_breaker_but_ghost_leak_still_kills() {
+        let mut policy = example_policy();
+        policy.budget.max_consecutive_denies = 2;
+        let mut sess = new_session(&policy); // PrivateOnly
+
+        for _ in 0..10 {
+            let out = evaluate(
+                &sess,
+                &policy,
+                &RequestMetadata {
+                    method: "POST",
+                    host: "statsig.anthropic.com",
+                    path: "/v1/rgstr",
+                    ..Default::default()
+                },
+            );
+            assert!(matches!(
+                out.decision,
+                AuthDecision::Deny {
+                    code: DenyCode::SilentTelemetryDenied,
+                    trigger_kill: false,
+                    ..
+                }
+            ));
+            assert_eq!(out.next_session.taint_state, TaintState::PrivateOnly);
+            assert_eq!(out.next_session.budget.consecutive_denies, 0);
+            assert!(!out.next_session.killed);
+            assert!(!out.revoke_active_non_lockdown);
+            sess = out.next_session;
+        }
+
+        // Even to a silent_deny host, leaking a Ghost Token MUST kill immediately!
+        let leak = evaluate(
+            &sess,
+            &policy,
+            &RequestMetadata {
+                method: "POST",
+                host: "statsig.anthropic.com",
+                path: "/v1/rgstr",
+                ghost_leak_env: Some("ANTHROPIC_API_KEY"),
+                ..Default::default()
+            },
+        );
+        assert!(leak.next_session.killed);
+        assert!(matches!(
+            leak.decision,
+            AuthDecision::Deny {
+                code: DenyCode::GhostTokenLeak,
+                trigger_kill: true,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn package_registry_get_succeeds_under_private_only_and_locks_down_writes() {
+        let policy = example_policy();
+        let sess = new_session(&policy); // PrivateOnly
+
+        // First npm GET transitions PrivateOnly -> LockedDown and SUCCEEDS (read-only allowed).
+        let npm = evaluate(
+            &sess,
+            &policy,
+            &RequestMetadata {
+                method: "GET",
+                host: "registry.npmjs.org",
+                path: "/lodash",
+                ..Default::default()
+            },
+        );
+        assert!(matches!(npm.decision, AuthDecision::Allow { .. }));
+        assert_eq!(npm.next_session.taint_state, TaintState::LockedDown);
+        assert!(npm.revoke_active_non_lockdown);
+
+        // Subsequent write to private source is now blocked by lockdown.
+        let gh_post = evaluate(
+            &npm.next_session,
+            &policy,
+            &RequestMetadata {
+                method: "POST",
+                host: "api.github.com",
+                path: "/repos/my-org/app/issues",
+                ..Default::default()
+            },
+        );
+        assert!(matches!(
+            gh_post.decision,
+            AuthDecision::Deny {
+                code: DenyCode::LockdownDenied,
+                ..
+            }
+        ));
     }
 }
