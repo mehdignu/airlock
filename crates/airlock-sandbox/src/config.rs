@@ -87,6 +87,45 @@ pub const SAFE_PASSTHROUGH_ENV_VARS: &[&str] = &[
     "HOMEBREW_REPOSITORY",
 ];
 
+/// Default user-installed developer toolchains and non-secret git config exposed read-only
+/// inside `$HOME` when `filesystem.isolate_home` is `true` (default). Everything else under
+/// `$HOME` (such as `~/.claude.json`, `~/.config/gcloud`, `~/.azure`, browser profiles,
+/// `~/Documents`, shell history, and future CLI credential stores) is hidden by default
+/// (SPEC S11).
+pub const DEFAULT_HOME_ALLOW_READ: &[&str] = &[
+    "~/.gitconfig",
+    "~/.config/git",
+    "~/.cargo/bin",
+    "~/.rustup",
+    "~/.nvm",
+    "~/.fnm",
+    "~/.volta",
+    "~/.nodenv",
+    "~/.bun",
+    "~/.deno",
+    "~/.pyenv",
+    "~/.asdf",
+    "~/.mise",
+    "~/.rbenv",
+    "~/.sdkman",
+    "~/.nix-profile",
+    "~/.conda",
+    "~/miniconda3",
+    "~/anaconda3",
+    "~/miniforge3",
+    "~/.local/bin",
+    "~/.local/lib",
+    "~/.local/share/uv",
+    "~/.local/share/pipx",
+    "~/.local/share/claude",
+    "~/.local/share/mise",
+    "~/.local/share/fnm",
+    "~/.local/share/pnpm",
+    "~/.local/state/nix",
+    "~/go/bin",
+    "~/bin",
+];
+
 /// Complete specification passed from host `airlock run` into the OS sandbox initializer.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SandboxSpec {

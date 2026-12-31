@@ -1,22 +1,23 @@
 //! Zero-buffer streaming HTTP/HTTPS/WebSocket MITM enforcer proxy (SPEC S1–S10, L1–L3).
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use airlock_core::{
-    AuthDecision, DenyCode, DenyResponse, EgressClass, IpValidationOptions, MAX_MCP_BODY_BYTES,
-    RequestMetadata, evaluate, normalize_host,
+    AuthDecision, DenyCode, DenyResponse, EgressClass, IpValidationOptions, MAX_LLM_BODY_BYTES,
+    MAX_MCP_BODY_BYTES, RequestMetadata, StreamScrubber, evaluate, normalize_host,
 };
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64_STD;
 use bytes::Bytes;
 use flate2::read::{DeflateDecoder, GzDecoder};
+use flate2::write::{GzDecoder as WriteGzDecoder, ZlibDecoder as WriteZlibDecoder};
 use http::header::{
-    ALT_SVC, CONNECTION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HOST, LOCATION,
-    PROXY_AUTHENTICATE, PROXY_AUTHORIZATION, UPGRADE,
+    ACCEPT_ENCODING, ALT_SVC, CONNECTION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HOST,
+    LOCATION, PROXY_AUTHENTICATE, PROXY_AUTHORIZATION, UPGRADE,
 };
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri};
 use http_body_util::{BodyExt, Full};
@@ -365,7 +366,7 @@ async fn handle_l7_request(
         false
     };
 
-    // Determine whether this request targets a configured MCP endpoint.
+    // Determine whether this request targets a configured MCP endpoint or a trusted LLM write endpoint.
     let path_for_mcp = airlock_core::validate_and_canonicalize_path(&raw_path_and_query).ok();
     let is_mcp_endpoint = match (&normalized_for_mcp, &path_for_mcp) {
         (Some(h), Some(p)) => state
@@ -376,13 +377,23 @@ async fn handle_l7_request(
             .any(|r| r.matches_endpoint(h, p)),
         _ => false,
     };
+    let is_trusted_infra_write = matches!(method_str.as_str(), "POST" | "PUT" | "PATCH")
+        && match (&normalized_for_mcp, &path_for_mcp) {
+            (Some(h), Some(p)) => state
+                .policy
+                .rules
+                .trusted_infra
+                .iter()
+                .any(|r| r.matches(h, p, &method_str)),
+            _ => false,
+        };
 
     let is_websocket = headers
         .get(UPGRADE)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
 
-    // Extract header tuples for ghost-leak / foreign-credential inspection.
+    // Extract header tuples for ghost-leak / foreign-credential / LLM-beta inspection.
     let header_pairs: Vec<(String, String)> = headers
         .iter()
         .filter(|(k, _)| *k != PROXY_AUTHORIZATION)
@@ -396,48 +407,67 @@ async fn handle_l7_request(
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
+    let llm_beta_headers: Vec<&str> = header_pairs
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("anthropic-beta"))
+        .map(|(_, v)| v.as_str())
+        .collect();
 
     let (parts, incoming_body) = req.into_parts();
     let content_len_hint = incoming_body.size_hint().upper();
     let should_buffer_preflight = !is_websocket
         && (is_mcp_endpoint
+            || is_trusted_infra_write
             || content_len_hint.is_some_and(|len| len <= PREFLIGHT_BODY_LIMIT as u64));
 
-    let (buffered_body, streaming_body, mcp_decoded_body, mcp_encoding_unsupported) =
-        if should_buffer_preflight {
-            let max_cap = if is_mcp_endpoint {
-                MAX_MCP_BODY_BYTES
-            } else {
-                PREFLIGHT_BODY_LIMIT
-            };
-            match collect_bounded_body(incoming_body, max_cap).await {
-                Ok(bytes) => {
-                    if is_mcp_endpoint {
-                        let enc = headers
-                            .get(CONTENT_ENCODING)
-                            .and_then(|v| v.to_str().ok())
-                            .unwrap_or("")
-                            .trim()
-                            .to_ascii_lowercase();
-                        match decode_body_for_mcp(&bytes, &enc, MAX_MCP_BODY_BYTES) {
-                            Ok(decoded) => (Some(bytes), None, Some(decoded), false),
-                            Err(_) => (Some(bytes), None, None, true),
-                        }
-                    } else {
-                        (Some(bytes), None, None, false)
+    let (
+        buffered_body,
+        streaming_body,
+        mcp_decoded_body,
+        mcp_encoding_unsupported,
+        llm_decoded_body,
+        llm_encoding_unsupported,
+    ) = if should_buffer_preflight {
+        let max_cap = if is_mcp_endpoint {
+            MAX_MCP_BODY_BYTES
+        } else if is_trusted_infra_write {
+            MAX_LLM_BODY_BYTES
+        } else {
+            PREFLIGHT_BODY_LIMIT
+        };
+        match collect_bounded_body(incoming_body, max_cap).await {
+            Ok(bytes) => {
+                let enc = headers
+                    .get(CONTENT_ENCODING)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                if is_mcp_endpoint {
+                    match decode_body_bounded(&bytes, &enc, MAX_MCP_BODY_BYTES) {
+                        Ok(decoded) => (Some(bytes), None, Some(decoded), false, None, false),
+                        Err(_) => (Some(bytes), None, None, true, None, false),
                     }
-                }
-                Err(_) => {
-                    return simple_json_error(
-                        StatusCode::PAYLOAD_TOO_LARGE,
-                        "BODY_TOO_LARGE",
-                        "Request body exceeded Airlock inspection limit.",
-                    );
+                } else if is_trusted_infra_write {
+                    match decode_body_bounded(&bytes, &enc, MAX_LLM_BODY_BYTES) {
+                        Ok(decoded) => (Some(bytes), None, None, false, Some(decoded), false),
+                        Err(_) => (Some(bytes), None, None, false, None, true),
+                    }
+                } else {
+                    (Some(bytes), None, None, false, None, false)
                 }
             }
-        } else {
-            (None, Some(incoming_body), None, false)
-        };
+            Err(_) => {
+                return simple_json_error(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "BODY_TOO_LARGE",
+                    "Request body exceeded Airlock inspection limit.",
+                );
+            }
+        }
+    } else {
+        (None, Some(incoming_body), None, false, None, false)
+    };
 
     // Inspect raw fields (URI + header values + buffered body) for Ghost Token leaks (SPEC S1).
     let mut raw_fields: Vec<&str> = Vec::with_capacity(header_refs.len() + 1);
@@ -447,6 +477,7 @@ async fn handle_l7_request(
     }
     let inspect_body_slice: &[u8] = mcp_decoded_body
         .as_deref()
+        .or(llm_decoded_body.as_deref())
         .or(buffered_body.as_deref())
         .unwrap_or(&[]);
 
@@ -494,6 +525,9 @@ async fn handle_l7_request(
             present_ghost_secrets,
             mcp_body: mcp_decoded_body.as_deref(),
             mcp_encoding_unsupported,
+            llm_body: llm_decoded_body.as_deref(),
+            llm_encoding_unsupported,
+            llm_beta_headers,
         };
         let out = evaluate(&sess_guard, &state.policy, &meta);
 
@@ -689,11 +723,17 @@ async fn handle_l7_request(
     // (`use_tls == true`) — NEVER over plain HTTP — and `Host` is always canonicalized to
     // `norm_host` rather than trusting client-supplied `Host` headers.
     let norm_host = normalize_host(&target_host).unwrap_or_else(|_| target_host.clone());
+    let mut swapped_any_secret = false;
     let upstream_path = if use_tls {
-        state
+        if let Some(swapped) = state
             .vault
             .swap_uri_for_host(&norm_host, &raw_path_and_query)
-            .unwrap_or(raw_path_and_query)
+        {
+            swapped_any_secret = true;
+            swapped
+        } else {
+            raw_path_and_query
+        }
     } else {
         raw_path_and_query
     };
@@ -704,6 +744,7 @@ async fn handle_l7_request(
         }
     };
 
+    let host_has_secrets = state.vault.host_has_secrets(&norm_host);
     let mut upstream_headers = HeaderMap::new();
     for (name, value) in &headers {
         if *name == PROXY_AUTHORIZATION || *name == HOST {
@@ -713,15 +754,25 @@ async fn handle_l7_request(
         if !is_websocket && is_hop_by_hop(name) {
             continue;
         }
+        // Prevent secret-bearing upstreams from returning opaque compressed responses
+        // (`br`/`zstd`/etc.) that could hide reflected real secrets from response scrubbing.
+        if host_has_secrets && *name == ACCEPT_ENCODING {
+            continue;
+        }
         if use_tls
             && let Ok(val_str) = value.to_str()
             && let Some(swapped) = state.vault.swap_header_for_host(&norm_host, val_str)
             && let Ok(hv) = HeaderValue::from_str(&swapped)
         {
+            swapped_any_secret = true;
             upstream_headers.append(name.clone(), hv);
             continue;
         }
         upstream_headers.append(name.clone(), value.clone());
+    }
+    let scrub_strict = swapped_any_secret || host_has_secrets;
+    if scrub_strict {
+        upstream_headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
     }
     let canonical_host_hdr = if (use_tls && target_port == 443) || (!use_tls && target_port == 80) {
         norm_host.clone()
@@ -834,6 +885,41 @@ async fn handle_l7_request(
     resp_parts.headers.remove(ALT_SVC);
 
     let mut scrubbed_headers = scrub_response_headers(&resp_parts.headers, &state.vault);
+
+    // Inspect response `Content-Encoding` on secret-bearing hosts so reflected real secrets
+    // cannot hide inside gzipped/compressed responses (SPEC S1).
+    let resp_encoding = scrubbed_headers
+        .get(CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let decompressor = if scrub_strict && !resp_encoding.is_empty() && resp_encoding != "identity" {
+        match resp_encoding.as_str() {
+            "gzip" | "x-gzip" => {
+                scrubbed_headers.remove(CONTENT_ENCODING);
+                scrubbed_headers.remove(CONTENT_LENGTH);
+                ResponseDecompressor::Gzip(WriteGzDecoder::new(Vec::new()))
+            }
+            "deflate" => {
+                scrubbed_headers.remove(CONTENT_ENCODING);
+                scrubbed_headers.remove(CONTENT_LENGTH);
+                ResponseDecompressor::Deflate(WriteZlibDecoder::new(Vec::new()))
+            }
+            other => {
+                return simple_json_error(
+                    StatusCode::BAD_GATEWAY,
+                    "OPAQUE_ENCODED_RESPONSE_BLOCKED",
+                    &format!(
+                        "Upstream returned unsupported Content-Encoding '{other}' on a secret-bearing host; refusing to forward unscrubbed compressed response."
+                    ),
+                );
+            }
+        }
+    } else {
+        ResponseDecompressor::Plain
+    };
+
     // When response scrubbing is active, replacing a real secret with a ghost token of
     // different byte length changes the body size — drop Content-Length so Hyper uses
     // chunked transfer encoding cleanly without framing mismatch.
@@ -842,14 +928,18 @@ async fn handle_l7_request(
     }
     resp_parts.headers = scrubbed_headers;
 
-    // Stream response chunks back immediately (zero-buffer SSE) while scrubbing any reflected secrets
+    // Stream response chunks back immediately (zero-buffer SSE) while decompressing (if gzip/deflate
+    // on secret-bearing hosts), scrubbing any reflected secrets across arbitrary chunk boundaries,
     // and enforcing the per-chunk `stream_idle` timeout (SPEC S1, L1).
     let guarded_resp_body = ScrubbingResponseBody {
         inner: resp_body,
-        state: Arc::clone(&state),
+        decompressor,
+        scrubber: state.vault.stream_scrubber(),
         cancel: conn_token,
         idle_timeout,
         idle_sleep: Box::pin(tokio::time::sleep(idle_timeout)),
+        finished: false,
+        pending_trailer: None,
     }
     .boxed();
 
@@ -1058,14 +1148,50 @@ impl Body for GuardedRequestBody {
     }
 }
 
-/// Zero-buffer streaming response body wrapper that scrubs reflected real secrets per chunk
+enum ResponseDecompressor {
+    Plain,
+    Gzip(WriteGzDecoder<Vec<u8>>),
+    Deflate(WriteZlibDecoder<Vec<u8>>),
+}
+
+impl ResponseDecompressor {
+    fn push_chunk(&mut self, data: &[u8]) -> std::io::Result<Vec<u8>> {
+        match self {
+            Self::Plain => Ok(data.to_vec()),
+            Self::Gzip(dec) => {
+                dec.write_all(data)?;
+                dec.flush()?;
+                Ok(std::mem::take(dec.get_mut()))
+            }
+            Self::Deflate(dec) => {
+                dec.write_all(data)?;
+                dec.flush()?;
+                Ok(std::mem::take(dec.get_mut()))
+            }
+        }
+    }
+
+    fn finish(&mut self) -> std::io::Result<Vec<u8>> {
+        match std::mem::replace(self, Self::Plain) {
+            Self::Plain => Ok(Vec::new()),
+            Self::Gzip(dec) => dec.finish(),
+            Self::Deflate(dec) => dec.finish(),
+        }
+    }
+}
+
+/// Zero-buffer streaming response body wrapper that decompresses gzip/deflate on secret-bearing
+/// hosts, scrubs reflected real secrets across arbitrary chunk boundaries via `StreamScrubber`,
 /// and enforces `stream_idle` timeout between chunks (SPEC S1, L1).
 struct ScrubbingResponseBody {
     inner: Incoming,
-    state: Arc<ProxyState>,
+    decompressor: ResponseDecompressor,
+    scrubber: StreamScrubber,
     cancel: CancellationToken,
     idle_timeout: std::time::Duration,
     idle_sleep: Pin<Box<tokio::time::Sleep>>,
+    finished: bool,
+    pending_trailer: Option<Frame<Bytes>>,
 }
 
 impl Body for ScrubbingResponseBody {
@@ -1079,26 +1205,68 @@ impl Body for ScrubbingResponseBody {
         if self.cancel.is_cancelled() {
             return Poll::Ready(Some(Err("response stream revoked by Airlock".into())));
         }
-        match Pin::new(&mut self.inner).poll_frame(cx) {
-            Poll::Pending => {
-                if self.idle_sleep.as_mut().poll(cx).is_ready() {
-                    return Poll::Ready(Some(Err("response stream idle timeout exceeded".into())));
-                }
-                Poll::Pending
-            }
-            Poll::Ready(None) => Poll::Ready(None),
-            Poll::Ready(Some(Err(e))) => Poll::Ready(Some(Err(Box::new(e)))),
-            Poll::Ready(Some(Ok(frame))) => {
-                let next_deadline = tokio::time::Instant::now() + self.idle_timeout;
-                self.idle_sleep.as_mut().reset(next_deadline);
-                let mapped = match frame.into_data() {
-                    Ok(data) => {
-                        let scrubbed = self.state.vault.scrub_real_secrets_bytes(&data);
-                        Frame::data(Bytes::from(scrubbed))
+        if let Some(trailer) = self.pending_trailer.take() {
+            return Poll::Ready(Some(Ok(trailer)));
+        }
+        if self.finished {
+            return Poll::Ready(None);
+        }
+
+        loop {
+            match Pin::new(&mut self.inner).poll_frame(cx) {
+                Poll::Pending => {
+                    if self.idle_sleep.as_mut().poll(cx).is_ready() {
+                        return Poll::Ready(Some(Err(
+                            "response stream idle timeout exceeded".into()
+                        )));
                     }
-                    Err(other) => other,
-                };
-                Poll::Ready(Some(Ok(mapped)))
+                    return Poll::Pending;
+                }
+                Poll::Ready(None) => {
+                    self.finished = true;
+                    let trailing_raw = match self.decompressor.finish() {
+                        Ok(b) => b,
+                        Err(e) => return Poll::Ready(Some(Err(Box::new(e)))),
+                    };
+                    let mut final_out = self.scrubber.push_chunk(&trailing_raw);
+                    final_out.extend_from_slice(&self.scrubber.finish());
+                    if final_out.is_empty() {
+                        return Poll::Ready(None);
+                    }
+                    return Poll::Ready(Some(Ok(Frame::data(Bytes::from(final_out)))));
+                }
+                Poll::Ready(Some(Err(e))) => return Poll::Ready(Some(Err(Box::new(e)))),
+                Poll::Ready(Some(Ok(frame))) => {
+                    let next_deadline = tokio::time::Instant::now() + self.idle_timeout;
+                    self.idle_sleep.as_mut().reset(next_deadline);
+                    match frame.into_data() {
+                        Ok(data) => {
+                            let plain = match self.decompressor.push_chunk(&data) {
+                                Ok(b) => b,
+                                Err(e) => return Poll::Ready(Some(Err(Box::new(e)))),
+                            };
+                            let scrubbed = self.scrubber.push_chunk(&plain);
+                            if !scrubbed.is_empty() {
+                                return Poll::Ready(Some(Ok(Frame::data(Bytes::from(scrubbed)))));
+                            }
+                            // Chunk held inside decompressor or prefix carry-over buffer;
+                            // continue polling `inner` rather than returning Pending spuriously.
+                        }
+                        Err(trailers) => {
+                            let trailing_raw = match self.decompressor.finish() {
+                                Ok(b) => b,
+                                Err(e) => return Poll::Ready(Some(Err(Box::new(e)))),
+                            };
+                            let mut final_out = self.scrubber.push_chunk(&trailing_raw);
+                            final_out.extend_from_slice(&self.scrubber.finish());
+                            if !final_out.is_empty() {
+                                self.pending_trailer = Some(trailers);
+                                return Poll::Ready(Some(Ok(Frame::data(Bytes::from(final_out)))));
+                            }
+                            return Poll::Ready(Some(Ok(trailers)));
+                        }
+                    }
+                }
             }
         }
     }
@@ -1183,10 +1351,10 @@ async fn collect_bounded_body(mut body: Incoming, max_bytes: usize) -> Result<By
     Ok(Bytes::from(out))
 }
 
-fn decode_body_for_mcp(raw: &[u8], encoding: &str, max_bytes: usize) -> Result<Vec<u8>, ()> {
+fn decode_body_bounded(raw: &[u8], encoding: &str, max_bytes: usize) -> Result<Vec<u8>, ()> {
     match encoding {
         "" | "identity" => Ok(raw.to_vec()),
-        "gzip" => {
+        "gzip" | "x-gzip" => {
             let mut dec = GzDecoder::new(raw).take((max_bytes as u64) + 1);
             let mut out = Vec::new();
             dec.read_to_end(&mut out).map_err(|_| ())?;

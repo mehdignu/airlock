@@ -202,12 +202,20 @@ impl SecretVault {
         if changed { Some(current) } else { None }
     }
 
-    /// Swaps ghost tokens inside a request URI/query string ONLY if `normalized_host` is allowed.
+    /// Returns true if any configured secret permits `normalized_host`.
+    pub fn host_has_secrets(&self, normalized_host: &str) -> bool {
+        self.bindings
+            .iter()
+            .any(|b| b.host_allowed(normalized_host))
+    }
+
+    /// Swaps ghost tokens inside a request URI/query string ONLY if `normalized_host` is allowed
+    /// AND the secret rule explicitly opts in with `allow_url_swap: true` (default `false`, SPEC S1).
     pub fn swap_uri_for_host(&self, normalized_host: &str, uri: &str) -> Option<String> {
         let mut current = uri.to_string();
         let mut changed = false;
         for binding in &self.bindings {
-            if !binding.host_allowed(normalized_host) {
+            if !binding.rule.allow_url_swap || !binding.host_allowed(normalized_host) {
                 continue;
             }
             if current.contains(&binding.ghost_token) {
@@ -216,6 +224,12 @@ impl SecretVault {
             }
         }
         if changed { Some(current) } else { None }
+    }
+
+    /// Builds a chunk-boundary-safe streaming response scrubber for all real secrets in this vault
+    /// (raw, Base64 standard/URL-safe, URL-encoded upper/lowercase, and hex encodings; SPEC S1).
+    pub fn stream_scrubber(&self) -> StreamScrubber {
+        StreamScrubber::new(self)
     }
 
     /// Scrubs any occurrence of real secret values (raw, URL-encoded, Base64) from a string
@@ -353,6 +367,136 @@ fn percent_encode_ascii(input: &str) -> String {
     out
 }
 
+/// Streaming response scrubber that catches real secrets even when split across arbitrary
+/// chunk boundaries (down to 1 byte per chunk), while emitting non-matching chunks immediately
+/// with zero added SSE latency (SPEC S1, L1).
+#[derive(Debug, Default)]
+pub struct StreamScrubber {
+    /// `(needle_bytes, replacement_bytes)` sorted longest-needle-first.
+    needles: Vec<(Vec<u8>, Vec<u8>)>,
+    pending: Vec<u8>,
+}
+
+impl StreamScrubber {
+    pub fn new(vault: &SecretVault) -> Self {
+        let mut needles: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        for binding in vault.bindings() {
+            let real = binding.real_secret();
+            if real.is_empty() {
+                continue;
+            }
+            let repl = binding.ghost_token.as_bytes().to_vec();
+            let raw = real.as_bytes().to_vec();
+            let b64_std = B64_STD.encode(&raw).into_bytes();
+            let b64_url = B64_URL.encode(&raw).into_bytes();
+            let url_upper = percent_encode_ascii(real).into_bytes();
+            let url_lower = percent_encode_ascii_lower(real).into_bytes();
+            let hex_lower = hex_encode_lower(&raw).into_bytes();
+            let hex_upper = hex_lower
+                .iter()
+                .map(|b| b.to_ascii_uppercase())
+                .collect::<Vec<u8>>();
+
+            for cand in [
+                raw, b64_std, b64_url, url_upper, url_lower, hex_lower, hex_upper,
+            ] {
+                if !cand.is_empty() && !needles.iter().any(|(existing, _)| *existing == cand) {
+                    needles.push((cand, repl.clone()));
+                }
+            }
+        }
+        // Longest needle first so encoded variants never get partially broken by shorter needles.
+        needles.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
+        Self {
+            needles,
+            pending: Vec::new(),
+        }
+    }
+
+    pub fn is_noop(&self) -> bool {
+        self.needles.is_empty()
+    }
+
+    /// Processes an incoming chunk and returns all bytes guaranteed not to be a prefix of any
+    /// real secret needle. Any suffix matching a proper prefix of a needle is held until the
+    /// next chunk or [`Self::finish`].
+    pub fn push_chunk(&mut self, chunk: &[u8]) -> Vec<u8> {
+        if self.needles.is_empty() {
+            return chunk.to_vec();
+        }
+        if chunk.is_empty() {
+            return Vec::new();
+        }
+        self.pending.extend_from_slice(chunk);
+        self.scrub_pending_in_place();
+
+        let keep = longest_proper_prefix_suffix(&self.pending, &self.needles);
+        if keep == 0 {
+            std::mem::take(&mut self.pending)
+        } else if keep >= self.pending.len() {
+            Vec::new()
+        } else {
+            let split_at = self.pending.len() - keep;
+            let tail = self.pending.split_off(split_at);
+            std::mem::replace(&mut self.pending, tail)
+        }
+    }
+
+    /// Flushes any remaining buffered suffix at end-of-stream after a final scrub pass.
+    pub fn finish(&mut self) -> Vec<u8> {
+        if self.pending.is_empty() {
+            return Vec::new();
+        }
+        self.scrub_pending_in_place();
+        std::mem::take(&mut self.pending)
+    }
+
+    fn scrub_pending_in_place(&mut self) {
+        let mut buf = std::mem::take(&mut self.pending);
+        for (needle, repl) in &self.needles {
+            buf = replace_bytes(&buf, needle, repl);
+        }
+        self.pending = buf;
+    }
+}
+
+/// Returns the length of the longest non-empty suffix of `buf` that is a proper prefix
+/// (`1..needle.len()`) of any needle in `needles`.
+fn longest_proper_prefix_suffix(buf: &[u8], needles: &[(Vec<u8>, Vec<u8>)]) -> usize {
+    if buf.is_empty() {
+        return 0;
+    }
+    let mut best = 0usize;
+    for (needle, _) in needles {
+        let max_len = (needle.len().saturating_sub(1)).min(buf.len());
+        if max_len <= best {
+            continue;
+        }
+        for len in (best + 1..=max_len).rev() {
+            if buf[buf.len() - len..] == needle[..len] {
+                best = len;
+                break;
+            }
+        }
+    }
+    best
+}
+
+fn percent_encode_ascii_lower(input: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(input.len());
+    for &b in input.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
 fn replace_bytes(haystack: &[u8], needle: &[u8], replacement: &[u8]) -> Vec<u8> {
     if needle.is_empty() || haystack.len() < needle.len() {
         return haystack.to_vec();
@@ -386,6 +530,7 @@ mod tests {
                 ghost_prefix: "al_ghost_gh_".into(),
                 allowed_hosts: vec!["api.github.com".into(), "github.com".into()],
                 allow_basic_auth: true,
+                allow_url_swap: false,
                 reject_foreign_credentials: true,
             },
         );
@@ -479,5 +624,55 @@ mod tests {
         let scrubbed = vault.scrub_real_secrets_str(reflected);
         assert!(!scrubbed.contains("ghp_REAL_SUPER_SECRET_12345"));
         assert!(scrubbed.contains(ghost));
+    }
+
+    #[test]
+    fn url_swap_is_disabled_by_default_and_requires_opt_in() {
+        let vault = test_vault();
+        let ghost = &vault.bindings()[0].ghost_token;
+        let uri = format!("/echo?token={ghost}");
+        assert!(
+            vault.swap_uri_for_host("api.github.com", &uri).is_none(),
+            "URL ghost swapping MUST be disabled by default"
+        );
+
+        let mut rule = vault.bindings()[0].rule.clone();
+        rule.allow_url_swap = true;
+        let opt_in_vault = SecretVault::new(vec![SecretBinding::new(
+            "GITHUB_TOKEN".into(),
+            ghost.clone(),
+            SecretValue::new("ghp_REAL_SUPER_SECRET_12345".into()),
+            rule,
+        )]);
+        let swapped = opt_in_vault
+            .swap_uri_for_host("api.github.com", &uri)
+            .expect("explicit allow_url_swap should swap");
+        assert_eq!(swapped, "/echo?token=ghp_REAL_SUPER_SECRET_12345");
+    }
+
+    #[test]
+    fn stream_scrubber_catches_chunk_split_secrets_with_zero_sse_delay() {
+        let vault = test_vault();
+        let ghost = &vault.bindings()[0].ghost_token;
+        let real = "ghp_REAL_SUPER_SECRET_12345";
+        let b64 = B64_STD.encode(real.as_bytes());
+
+        // 1. Normal SSE chunk not ending in any secret prefix streams immediately (zero delay).
+        let mut scrubber = vault.stream_scrubber();
+        let sse = b"data: {\"delta\":\"hello world\"}\n\n";
+        assert_eq!(scrubber.push_chunk(sse), sse);
+
+        // 2. Real secret split 1 byte per chunk MUST be scrubbed completely.
+        let payload = format!("prefix|{real}|b64={b64}|suffix");
+        let mut scrubber = vault.stream_scrubber();
+        let mut out = Vec::new();
+        for byte in payload.as_bytes() {
+            out.extend_from_slice(&scrubber.push_chunk(&[*byte]));
+        }
+        out.extend_from_slice(&scrubber.finish());
+        let out_str = String::from_utf8(out).unwrap();
+        assert!(!out_str.contains(real), "raw secret leaked: {out_str}");
+        assert!(!out_str.contains(&b64), "base64 secret leaked: {out_str}");
+        assert_eq!(out_str, format!("prefix|{ghost}|b64={ghost}|suffix"));
     }
 }

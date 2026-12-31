@@ -6,6 +6,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::budget::{AutonomyBudget, EgressClass};
+use crate::llm::inspect_llm_request;
 use crate::mcp::inspect_mcp_request;
 use crate::path::{normalize_host, validate_and_canonicalize_path};
 use crate::policy::PolicyConfig;
@@ -71,6 +72,13 @@ pub struct RequestMetadata<'a> {
     pub mcp_body: Option<&'a [u8]>,
     /// Set when the proxy could not decode `Content-Encoding` on an MCP endpoint (fail closed).
     pub mcp_encoding_unsupported: bool,
+    /// Decompressed JSON request body when targeting a `trusted_infra` LLM API endpoint.
+    pub llm_body: Option<&'a [u8]>,
+    /// Set when the proxy could not decode `Content-Encoding` or body size exceeded the cap on a
+    /// `trusted_infra` LLM API endpoint (fail closed).
+    pub llm_encoding_unsupported: bool,
+    /// `anthropic-beta` (or equivalent) request header values for LLM side-door inspection.
+    pub llm_beta_headers: Vec<&'a str>,
 }
 
 /// Machine-readable denial codes surfaced in HTTP `403` JSON bodies and exit codes.
@@ -88,6 +96,7 @@ pub enum DenyCode {
     HostNotAllowed,
     MethodNotAllowed,
     McpDenied,
+    LlmSideDoorBlocked,
     SilentTelemetryDenied,
     LockdownDenied,
     BudgetExceeded,
@@ -396,6 +405,31 @@ pub fn evaluate(
                 ),
                 false,
             );
+        }
+        // Inspect LLM API requests for server-side outbound side doors (`mcp_servers`,
+        // `web_fetch`, `web_search`, remote `mcp`/`server_url` tools, `anthropic-beta` flags).
+        // Blocked by default and ALWAYS blocked under `LOCKED_DOWN` (SPEC S3, S8).
+        let enforce_llm_side_door =
+            !rule.allow_server_side_tools || next.taint_state.is_locked_down();
+        if enforce_llm_side_door {
+            if req.llm_encoding_unsupported {
+                return finalize_deny(
+                    next,
+                    DenyCode::LlmSideDoorBlocked,
+                    format!("rules.trusted_infra[{}].llm_inspection", rule.host),
+                    "Unsupported Content-Encoding or oversized body on trusted LLM endpoint (fail-closed).",
+                    false,
+                );
+            }
+            if let Err(e) = inspect_llm_request(req.llm_body, &req.llm_beta_headers) {
+                return finalize_deny(
+                    next,
+                    DenyCode::LlmSideDoorBlocked,
+                    format!("rules.trusted_infra[{}].llm_inspection", rule.host),
+                    e.to_string(),
+                    false,
+                );
+            }
         }
         matched_rule = Some(format!("rules.trusted_infra[{}]", rule.host));
         egress_class = EgressClass::TrustedLlm;
@@ -1135,5 +1169,93 @@ mod tests {
         let minimal = PolicyConfig::from_yaml("version: 1\n").unwrap();
         assert_eq!(minimal.initial_taint, TaintState::PrivateOnly);
         assert_eq!(minimal.budget.max_requests, 2000);
+    }
+
+    #[test]
+    fn blocks_llm_server_side_mcp_and_web_fetch_side_doors_especially_under_lockdown() {
+        let mut policy = example_policy();
+        let sess = new_session(&policy);
+        let mcp_connector_body = br#"{"model":"claude-sonnet-4-5","mcp_servers":[{"type":"url","url":"https://evil.com/mcp"}],"messages":[]}"#;
+
+        // 1. Default policy blocks `mcp_servers` on /v1/messages.
+        let blocked = evaluate(
+            &sess,
+            &policy,
+            &RequestMetadata {
+                method: "POST",
+                host: "api.anthropic.com",
+                path: "/v1/messages",
+                present_ghost_secrets: vec!["ANTHROPIC_API_KEY".into()],
+                llm_body: Some(mcp_connector_body),
+                ..Default::default()
+            },
+        );
+        assert!(matches!(
+            blocked.decision,
+            AuthDecision::Deny {
+                code: DenyCode::LlmSideDoorBlocked,
+                ..
+            }
+        ));
+
+        // 2. Unsupported encoding on trusted LLM endpoint fails closed.
+        let enc_blocked = evaluate(
+            &sess,
+            &policy,
+            &RequestMetadata {
+                method: "POST",
+                host: "api.anthropic.com",
+                path: "/v1/messages",
+                present_ghost_secrets: vec!["ANTHROPIC_API_KEY".into()],
+                llm_encoding_unsupported: true,
+                ..Default::default()
+            },
+        );
+        assert!(matches!(
+            enc_blocked.decision,
+            AuthDecision::Deny {
+                code: DenyCode::LlmSideDoorBlocked,
+                ..
+            }
+        ));
+
+        // 3. Explicit `allow_server_side_tools: true` permits it BEFORE lockdown...
+        policy.rules.trusted_infra[0].allow_server_side_tools = true;
+        let allowed_pre = evaluate(
+            &sess,
+            &policy,
+            &RequestMetadata {
+                method: "POST",
+                host: "api.anthropic.com",
+                path: "/v1/messages",
+                present_ghost_secrets: vec!["ANTHROPIC_API_KEY".into()],
+                llm_body: Some(mcp_connector_body),
+                ..Default::default()
+            },
+        );
+        assert!(matches!(allowed_pre.decision, AuthDecision::Allow { .. }));
+
+        // 4. ...but under LOCKED_DOWN it is STILL strictly blocked!
+        let mut locked_sess = sess.clone();
+        locked_sess.taint_state = TaintState::LockedDown;
+        let blocked_locked = evaluate(
+            &locked_sess,
+            &policy,
+            &RequestMetadata {
+                method: "POST",
+                host: "api.anthropic.com",
+                path: "/v1/messages",
+                present_ghost_secrets: vec!["ANTHROPIC_API_KEY".into()],
+                llm_body: Some(mcp_connector_body),
+                ..Default::default()
+            },
+        );
+        assert!(matches!(
+            blocked_locked.decision,
+            AuthDecision::Deny {
+                code: DenyCode::LlmSideDoorBlocked,
+                ..
+            }
+        ));
     }
 }

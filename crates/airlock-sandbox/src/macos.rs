@@ -10,7 +10,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use crate::config::{SandboxSpec, expand_tilde};
+use crate::config::{DEFAULT_HOME_ALLOW_READ, SandboxSpec, expand_tilde};
 
 /// Generates a strict deny-by-default Seatbelt (`.sb`) profile for macOS `sandbox-exec`:
 /// - Starts from `(deny default)` (no ambient Mach/XPC, Keychain, launchd, or network access)
@@ -61,9 +61,76 @@ pub fn generate_seatbelt_profile(
         "(allow network-outbound (remote tcp \"localhost:{proxy_port}\"))\n\n"
     ));
 
-    // 4. Filesystem read allowlist with explicit denials for credentials, Keychains, & active policy.
-    sb.push_str("; --- Filesystem Read Access & Credential Denials (SPEC S11) ---\n");
+    // 4. Filesystem read access: allow OS/runtime paths, apply allowlist-only `$HOME` isolation
+    //    when `isolate_home: true` (default), then explicitly deny credentials, Keychains, & browsers.
+    sb.push_str(
+        "; --- Filesystem Read Access, Allowlist-Only $HOME & Credential Denials (SPEC S11) ---\n",
+    );
     sb.push_str("(allow file-read* file-read-metadata)\n");
+    if spec.filesystem.isolate_home
+        && let Some(home_str) = home
+        && !home_str.is_empty()
+        && home_str != "/"
+    {
+        let home_dir = PathBuf::from(home_str);
+        sb.push_str(&format!(
+            "(deny file-read* (subpath \"{}\"))\n",
+            escape_sb(&home_dir.to_string_lossy())
+        ));
+        sb.push_str(&format!(
+            "(allow file-read-metadata (literal \"{}\"))\n",
+            escape_sb(&home_dir.to_string_lossy())
+        ));
+
+        let mut allowed_home_paths: BTreeSet<PathBuf> = BTreeSet::new();
+        for cand in [
+            Some(spec.workspace_dir.clone()),
+            spec.agent_state_dir.clone(),
+            Some(spec.session_tmp_dir.clone()),
+            Some(spec.ca_bundle_path.clone()),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if cand != home_dir && cand.starts_with(&home_dir) {
+                allowed_home_paths.insert(cand);
+            }
+        }
+        for w in &spec.filesystem.writable {
+            let resolved = resolve_against_workspace(w, &spec.workspace_dir, home);
+            if resolved != home_dir && resolved.starts_with(&home_dir) {
+                allowed_home_paths.insert(resolved);
+            }
+        }
+        for entry in DEFAULT_HOME_ALLOW_READ
+            .iter()
+            .copied()
+            .chain(spec.filesystem.allow_read.iter().map(String::as_str))
+        {
+            let resolved = expand_tilde(entry, home);
+            if resolved != home_dir && resolved.starts_with(&home_dir) {
+                allowed_home_paths.insert(resolved);
+            }
+        }
+
+        let mut meta_ancestors: BTreeSet<PathBuf> = BTreeSet::new();
+        for p in &allowed_home_paths {
+            collect_workspace_ancestors(p, &home_dir, &mut meta_ancestors);
+        }
+        for anc in meta_ancestors {
+            sb.push_str(&format!(
+                "(allow file-read-metadata (literal \"{}\"))\n",
+                escape_sb(&anc.to_string_lossy())
+            ));
+        }
+        for p in allowed_home_paths {
+            let escaped = escape_sb(&p.to_string_lossy());
+            sb.push_str(&format!(
+                "(allow file-read* (subpath \"{escaped}\") (literal \"{escaped}\"))\n"
+            ));
+        }
+    }
+
     for denied_read in &spec.filesystem.deny_read {
         let resolved = expand_tilde(denied_read, home);
         sb.push_str(&format!(
@@ -76,6 +143,11 @@ pub fn generate_seatbelt_profile(
         "~/Library/Keychains",
         "/Library/Keychains",
         "~/Library/Cookies",
+        "~/Library/Safari",
+        "~/Library/Application Support/Google/Chrome",
+        "~/Library/Application Support/Chromium",
+        "~/Library/Application Support/BraveSoftware",
+        "~/Library/Application Support/Firefox",
         "~/Library/Application Support/1Password",
         "~/Library/Group Containers/2BUA8C4S2C.com.1password",
     ] {
@@ -256,6 +328,11 @@ mod tests {
         assert!(!profile.contains("mDNSResponder"));
         assert!(!profile.contains("com.apple.lsd"));
         assert!(profile.contains("/Users/dev/Library/Keychains"));
+        assert!(profile.contains("(deny file-read* (subpath \"/Users/dev\"))"));
+        assert!(profile.contains("(allow file-read* (subpath \"/Users/dev/my-repo\")"));
+        assert!(profile.contains("/Users/dev/.claude.json"));
+        assert!(profile.contains("/Users/dev/.config/gcloud"));
+        assert!(profile.contains("/Users/dev/.azure"));
         assert!(profile.contains("(deny file-write-unlink (literal \"/Users/dev/my-repo/.git\"))"));
         assert!(profile.contains("/Users/dev/my-repo/.claude"));
         assert!(profile.contains("/Users/dev/my-repo/custom-policy.yaml"));

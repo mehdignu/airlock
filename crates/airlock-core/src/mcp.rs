@@ -50,7 +50,7 @@ pub struct McpInspectionOutcome {
 
 /// Strict JSON AST that rejects duplicate object keys at every nesting level.
 #[derive(Debug, Clone, PartialEq)]
-enum StrictJson {
+pub(crate) enum StrictJson {
     Null,
     Bool(bool),
     Number,

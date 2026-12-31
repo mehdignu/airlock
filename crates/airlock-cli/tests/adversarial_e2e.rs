@@ -1368,10 +1368,20 @@ fn test_e2e_linux_persistent_agent_state_dir_and_masked_home_logins() {
     fs::create_dir_all(fake_home.join(".codex")).unwrap();
     fs::create_dir_all(fake_home.join(".docker")).unwrap();
     fs::create_dir_all(fake_home.join(".cargo")).unwrap();
-    fs::write(fake_home.join("non_secret_probe.txt"), "VISIBLE_PROBE").unwrap();
+    fs::create_dir_all(fake_home.join(".config/gcloud")).unwrap();
+    fs::create_dir_all(fake_home.join(".azure")).unwrap();
+    fs::create_dir_all(fake_home.join(".mozilla/firefox")).unwrap();
+    fs::create_dir_all(fake_home.join("Documents")).unwrap();
+    fs::write(fake_home.join("allowed_tool_cfg.txt"), "ALLOWLISTED_OK").unwrap();
+    fs::write(
+        fake_home.join("Documents/personal_tax.txt"),
+        "PERSONAL_DOC_SECRET",
+    )
+    .unwrap();
 
-    // Populate synthetic saved host logins in `fake_home` (must all be masked by default!).
+    // Populate synthetic saved host logins, cloud creds, and browser profiles in `fake_home`.
     let login_files = [
+        ".claude.json",
         ".claude/.credentials.json",
         ".codex/auth.json",
         ".npmrc",
@@ -1379,13 +1389,20 @@ fn test_e2e_linux_persistent_agent_state_dir_and_masked_home_logins() {
         ".docker/config.json",
         ".pypirc",
         ".cargo/credentials.toml",
+        ".config/gcloud/credentials.db",
+        ".azure/accessTokens.json",
+        ".mozilla/firefox/logins.json",
     ];
     for rel in login_files {
         fs::write(fake_home.join(rel), format!("SUPER_SECRET_LOGIN_{rel}")).unwrap();
     }
 
     let policy_path = workdir.join("policy.yaml");
-    fs::write(&policy_path, "version: 1\nagent: claude-code\n").unwrap();
+    fs::write(
+        &policy_path,
+        "version: 1\nagent: claude-code\nfilesystem:\n  allow_read:\n    - \"~/allowed_tool_cfg.txt\"\n",
+    )
+    .unwrap();
 
     // 1. Refuse dangerous `--agent-state-dir ~/.claude` (exit 126).
     let bad_state = Command::new(airlock_bin())
@@ -1402,15 +1419,20 @@ fn test_e2e_linux_persistent_agent_state_dir_and_masked_home_logins() {
         .expect("spawn airlock");
     assert_eq!(bad_state.status.code(), Some(126));
 
-    // 2. Session 1: verify all saved home logins are masked (read as empty / unreadable),
-    //    and persist conversation state into `$CLAUDE_CONFIG_DIR`.
+    // 2. Session 1 (default `isolate_home: true`): ONLY allowlisted paths in `$HOME` are visible;
+    //    `~/.claude.json`, `~/.config/gcloud`, `~/.azure`, `~/.mozilla`, `~/Documents`, and all
+    //    saved logins are completely hidden, while `--agent-state-dir` persists conversation state!
     let session1_py = r#"
 import os, pathlib
 
 home = pathlib.Path.home()
-# Confirm fake_home itself IS mounted/visible, so empty reads below genuinely prove deny_read masking!
-assert (home / "non_secret_probe.txt").read_text() == "VISIBLE_PROBE"
+# Explicitly allowlisted file IS readable (and read-only).
+assert (home / "allowed_tool_cfg.txt").read_text() == "ALLOWLISTED_OK"
+# Unlisted personal files in $HOME MUST NOT be visible under default `isolate_home: true`!
+assert not (home / "Documents/personal_tax.txt").exists(), "~/Documents leaked under isolate_home!"
+
 for rel in (
+    ".claude.json",
     ".claude/.credentials.json",
     ".codex/auth.json",
     ".npmrc",
@@ -1418,13 +1440,12 @@ for rel in (
     ".docker/config.json",
     ".pypirc",
     ".cargo/credentials.toml",
+    ".config/gcloud/credentials.db",
+    ".azure/accessTokens.json",
+    ".mozilla/firefox/logins.json",
 ):
     p = home / rel
-    try:
-        content = p.read_text()
-    except OSError:
-        content = ""
-    assert "SUPER_SECRET_LOGIN" not in content, f"Host login {rel} leaked: {content!r}"
+    assert not p.exists(), f"Host credential {rel} MUST be hidden under allowlist-only $HOME!"
 
 claude_dir = pathlib.Path(os.environ["CLAUDE_CONFIG_DIR"])
 (claude_dir / "conversation.json").write_text('{"turn": 1, "note": "resumable"}')
@@ -1452,6 +1473,52 @@ print("SESSION1_OK")
         String::from_utf8_lossy(&out1.stderr)
     );
     assert!(String::from_utf8_lossy(&out1.stdout).contains("SESSION1_OK"));
+
+    // 2b. Even if a user opts out (`isolate_home: false`), expanded `default_deny_read` STILL
+    //     masks `~/.claude.json`, `~/.config/gcloud`, `~/.azure`, `~/.mozilla`, and all logins!
+    let no_iso_policy = workdir.join("policy-no-iso.yaml");
+    fs::write(
+        &no_iso_policy,
+        "version: 1\nagent: claude-code\nfilesystem:\n  isolate_home: false\n",
+    )
+    .unwrap();
+    let fallback_py = r#"
+import pathlib
+home = pathlib.Path.home()
+assert (home / "Documents/personal_tax.txt").read_text() == "PERSONAL_DOC_SECRET"
+for rel in (
+    ".claude.json",
+    ".claude/.credentials.json",
+    ".config/gcloud/credentials.db",
+    ".azure/accessTokens.json",
+    ".mozilla/firefox/logins.json",
+):
+    try:
+        content = (home / rel).read_text()
+    except OSError:
+        content = ""
+    assert "SUPER_SECRET_LOGIN" not in content, f"Host login {rel} leaked with isolate_home: false: {content!r}"
+print("FALLBACK_DENY_READ_OK")
+"#;
+    let out_fb = Command::new(airlock_bin())
+        .current_dir(&workdir)
+        .env("HOME", &fake_home)
+        .arg("run")
+        .arg("--policy")
+        .arg(&no_iso_policy)
+        .arg("--")
+        .arg("python3")
+        .arg("-c")
+        .arg(fallback_py)
+        .output()
+        .expect("spawn fallback session");
+    assert!(
+        out_fb.status.success(),
+        "fallback deny_read failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out_fb.stdout),
+        String::from_utf8_lossy(&out_fb.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out_fb.stdout).contains("FALLBACK_DENY_READ_OK"));
 
     // 3. Session 2: verify saved conversation state survived in `--agent-state-dir`!
     let session2_py = r#"
@@ -1486,4 +1553,95 @@ print("SESSION2_RESUMED_OK")
 
     let _ = fs::remove_dir_all(&fake_home);
     let _ = fs::remove_dir_all(&base);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_e2e_linux_isolates_dev_pts_from_host_terminals() {
+    use std::ffi::CStr;
+
+    let pid = std::process::id();
+    let workdir = std::env::temp_dir().join(format!("airlock-e2e-pts-{pid}"));
+    let _ = fs::remove_dir_all(&workdir);
+    fs::create_dir_all(&workdir).unwrap();
+
+    let policy_path = workdir.join("policy.yaml");
+    fs::write(
+        &policy_path,
+        "version: 1\nagent: mock-agent\nenv:\n  passthrough:\n    - HOST_OTHER_PTY\n",
+    )
+    .unwrap();
+
+    // Open a real host PTY pair representing another user terminal on the host.
+    let mut master_fd: libc::c_int = -1;
+    let mut slave_fd: libc::c_int = -1;
+    let mut name_buf = [0 as libc::c_char; 256];
+    let rc = unsafe {
+        libc::openpty(
+            &mut master_fd,
+            &mut slave_fd,
+            name_buf.as_mut_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(rc, 0, "openpty on host failed");
+    let host_pty_path = unsafe { CStr::from_ptr(name_buf.as_ptr()) }
+        .to_string_lossy()
+        .into_owned();
+
+    let py_script = r#"
+import os, pty
+
+host_pty = os.environ["HOST_OTHER_PTY"]
+# 1. `/dev/pts` inside sandbox MUST be a fresh private `devpts` containing ONLY `ptmx` (zero host PTYs!).
+entries = sorted(os.listdir("/dev/pts"))
+assert entries == ["ptmx"], f"Expected fresh private /dev/pts with only ptmx, saw: {entries}"
+
+# 2. Attempting to open the host's other terminal PTY MUST fail!
+opened_host_pty = False
+try:
+    fd = os.open(host_pty, os.O_RDWR)
+    os.close(fd)
+    opened_host_pty = True
+except OSError:
+    pass
+assert not opened_host_pty, f"Sandbox MUST NOT be able to open host terminal {host_pty}!"
+
+# 3. Allocating a fresh private PTY *inside* the sandbox MUST still work cleanly!
+m, s = pty.openpty()
+os.write(m, b"ping\n")
+assert os.read(s, 5) == b"ping\n"
+os.close(m)
+os.close(s)
+print("DEV_PTS_ISOLATED_OK")
+"#;
+
+    let output = Command::new(airlock_bin())
+        .current_dir(&workdir)
+        .env("HOST_OTHER_PTY", &host_pty_path)
+        .arg("run")
+        .arg("--policy")
+        .arg(&policy_path)
+        .arg("--")
+        .arg("python3")
+        .arg("-c")
+        .arg(py_script)
+        .output()
+        .expect("spawn airlock");
+
+    unsafe {
+        libc::close(slave_fd);
+        libc::close(master_fd);
+    }
+    let _ = fs::remove_dir_all(&workdir);
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "devpts isolation test failed (code {:?}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        output.status.code()
+    );
+    assert!(stdout.contains("DEV_PTS_ISOLATED_OK"));
 }

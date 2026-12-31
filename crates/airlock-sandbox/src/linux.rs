@@ -41,7 +41,7 @@ use seccompiler::{
 };
 use thiserror::Error;
 
-use crate::config::{SandboxSpec, build_child_env, expand_tilde};
+use crate::config::{DEFAULT_HOME_ALLOW_READ, SandboxSpec, build_child_env, expand_tilde};
 
 #[derive(Debug, Error)]
 pub enum LinuxSandboxError {
@@ -240,9 +240,10 @@ fn run_sandbox_init_inner(bridge_fd: RawFd, spec_fd: RawFd) -> Result<i32, Linux
 }
 
 fn run_namespace_pid1(bridge_fd: RawFd, spec: &SandboxSpec) -> Result<i32, LinuxSandboxError> {
-    // 1. Mount namespace isolation: make mounts private, mount fresh `/proc`, mask host sockets,
-    //    hide host credential stores, and lock down sensitive workspace config files (SPEC S6, S11).
-    setup_mount_namespace(spec)?;
+    // 1. Mount namespace isolation: make mounts private, mount fresh `/tmp`, `/dev/pts`, `/proc`,
+    //    isolate `$HOME` (allowlist-only), mask host sockets/credentials, and lock down sensitive
+    //    workspace config files (SPEC S6, S11).
+    let devpts_isolated = setup_mount_namespace(spec)?;
 
     // 2. Bring up loopback interface (`lo`) inside our isolated `CLONE_NEWNET`.
     bring_up_loopback()?;
@@ -292,7 +293,7 @@ fn run_namespace_pid1(bridge_fd: RawFd, spec: &SandboxSpec) -> Result<i32, Linux
             }
 
             // Apply Landlock LSM filesystem write confinement (SPEC S11).
-            apply_landlock(spec)?;
+            apply_landlock(spec, devpts_isolated)?;
 
             // Apply seccomp-bpf syscall filter (blocks ptrace/mount/TIOCSTI/AF_UNIX, SPEC S6).
             apply_seccomp(spec)?;
@@ -332,7 +333,7 @@ fn resolve_sandbox_path(entry: &str, workspace_dir: &Path, home: Option<&str>) -
     }
 }
 
-fn setup_mount_namespace(spec: &SandboxSpec) -> Result<(), LinuxSandboxError> {
+fn setup_mount_namespace(spec: &SandboxSpec) -> Result<bool, LinuxSandboxError> {
     // Prevent mount propagation back to host namespace (ALWAYS fail closed).
     mount(
         None::<&str>,
@@ -384,6 +385,22 @@ fn setup_mount_namespace(spec: &SandboxSpec) -> Result<(), LinuxSandboxError> {
         )?;
     }
 
+    // 2b. Mount a fresh private `devpts` (`newinstance`) on `/dev/pts` and bind `/dev/pts/ptmx`
+    //     over `/dev/ptmx` so ALL other host terminal PTYs (`/dev/pts/0`, `/dev/pts/1`, ...)
+    //     vanish completely from the sandbox (preventing cross-terminal snooping/injection),
+    //     while inherited stdio + `/dev/tty` and in-sandbox `openpty()` continue working (SPEC S11).
+    let devpts_isolated = match mount_private_devpts() {
+        Ok(isolated) => isolated,
+        Err(e) => {
+            fail_or_degrade(
+                spec.allow_degraded_sandbox,
+                "private /dev/pts devpts mount",
+                e,
+            )?;
+            false
+        }
+    };
+
     // 3. Mount fresh `/proc` reflecting only our isolated PID namespace (blocks host `/proc/<airlock>`).
     //    Fallback via a temporary mountpoint handles kernels where `/proc` has locked submounts.
     let proc_mounted = mount(
@@ -427,6 +444,26 @@ fn setup_mount_namespace(spec: &SandboxSpec) -> Result<(), LinuxSandboxError> {
         Some("size=4k,mode=0000"),
     ) {
         fail_or_degrade(spec.allow_degraded_sandbox, "empty mask tmpfs mount", e)?;
+    }
+
+    // If `devpts` isolation failed under `--allow-degraded-sandbox`, still mask `/dev/pts`
+    // so host terminals are NEVER exposed.
+    if !devpts_isolated && Path::new("/dev/pts").is_dir() {
+        let _ = mask_path(Path::new("/dev/pts"), &empty_mask_dir);
+    }
+
+    // 4b. Replace `$HOME` with an allowlist-only private `tmpfs` (`filesystem.isolate_home: true`
+    //     by default) exposing only the workspace, optional `agent_state_dir`, developer toolchains,
+    //     and `filesystem.allow_read`. Hides `~/.claude.json`, `~/.config/gcloud`, `~/.azure`,
+    //     browser profiles, shell history, and any unknown dotfiles by default (SPEC S11).
+    if spec.filesystem.isolate_home
+        && let Err(e) = mount_private_home(spec)
+    {
+        fail_or_degrade(
+            spec.allow_degraded_sandbox,
+            "allowlist-only $HOME tmpfs mount",
+            e,
+        )?;
     }
 
     // 5. Mask host IPC sockets, container daemons, `/run/user/<uid>`, resolvers,
@@ -616,7 +653,7 @@ fn setup_mount_namespace(spec: &SandboxSpec) -> Result<(), LinuxSandboxError> {
         }
     }
 
-    Ok(())
+    Ok(devpts_isolated)
 }
 
 /// Breadth-first scan of `workspace_dir` without following symlinks to discover pre-existing
@@ -776,6 +813,265 @@ fn anchor_dir_against_rename(dir: &Path) -> Result<(), LinuxSandboxError> {
         MsFlags::MS_BIND | MsFlags::MS_REC,
         None::<&str>,
     )?;
+    Ok(())
+}
+
+/// Mounts a fresh private `devpts` (`newinstance`) on `/dev/pts` and binds `/dev/pts/ptmx`
+/// over `/dev/ptmx` so host terminals in `/dev/pts/*` are completely invisible and unreachable
+/// inside the sandbox, while in-sandbox PTY creation (`openpty()`) continues working.
+fn mount_private_devpts() -> Result<bool, LinuxSandboxError> {
+    if !Path::new("/dev/pts").is_dir() {
+        return Ok(false);
+    }
+    mount(
+        Some("devpts"),
+        "/dev/pts",
+        Some("devpts"),
+        MsFlags::MS_NOSUID | MsFlags::MS_NOEXEC,
+        Some("newinstance,ptmxmode=0666,mode=0600"),
+    )?;
+    if Path::new("/dev/ptmx").exists() && Path::new("/dev/pts/ptmx").exists() {
+        mount(
+            Some("/dev/pts/ptmx"),
+            "/dev/ptmx",
+            None::<&str>,
+            MsFlags::MS_BIND,
+            None::<&str>,
+        )?;
+    }
+    Ok(true)
+}
+
+/// Replaces host `$HOME` with an allowlist-only private `tmpfs` preserving ONLY:
+/// - Read-write: `workspace_dir`, `agent_state_dir`, `session_tmp_dir`, `ca_bundle_path`,
+///   and explicit `filesystem.writable` paths that reside under `$HOME`.
+/// - Read-only: standard user-installed developer toolchains (`DEFAULT_HOME_ALLOW_READ`),
+///   explicit `filesystem.allow_read` entries, safe host `$PATH` directories under `$HOME`,
+///   and the parent directory of the resolved `spec.command[0]` executable if under `$HOME`
+///   (excluding anything covered by `deny_read`).
+fn mount_private_home(spec: &SandboxSpec) -> Result<(), LinuxSandboxError> {
+    let Ok(home_str) = std::env::var("HOME") else {
+        return Ok(());
+    };
+    if home_str.is_empty() {
+        return Ok(());
+    }
+    let home_dir = match fs::canonicalize(&home_str) {
+        Ok(p) if p.is_dir() && p != Path::new("/") => p,
+        _ => return Ok(()),
+    };
+
+    // Build canonicalized `deny_read` exclusion set so allowlisted paths can never expose them.
+    let mut deny_read_paths: Vec<PathBuf> = Vec::new();
+    for entry in &spec.filesystem.deny_read {
+        let expanded = expand_tilde(entry, Some(&home_str));
+        deny_read_paths.push(expanded.clone());
+        if let Ok(c) = fs::canonicalize(&expanded) {
+            deny_read_paths.push(c);
+        }
+    }
+    let is_denied_read =
+        |p: &Path| -> bool { deny_read_paths.iter().any(|d| p == d || p.starts_with(d)) };
+
+    // 1. Collect read-write paths strictly inside `$HOME`.
+    let mut rw_targets: BTreeSet<PathBuf> = BTreeSet::new();
+    for cand in [
+        Some(spec.workspace_dir.clone()),
+        spec.agent_state_dir.clone(),
+        Some(spec.session_tmp_dir.clone()),
+        Some(spec.ca_bundle_path.clone()),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if cand != home_dir && cand.starts_with(&home_dir) && cand.exists() {
+            rw_targets.insert(cand);
+        }
+    }
+    for w in &spec.filesystem.writable {
+        let resolved = resolve_sandbox_path(w, &spec.workspace_dir, Some(&home_str));
+        if resolved != home_dir && resolved.starts_with(&home_dir) && resolved.exists() {
+            rw_targets.insert(resolved);
+        }
+    }
+    // Deduplicate nested rw paths (keep outermost rw mount).
+    let mut rw_mounted: Vec<PathBuf> = Vec::new();
+    for p in rw_targets {
+        if !rw_mounted.iter().any(|parent| p.starts_with(parent)) {
+            rw_mounted.push(p);
+        }
+    }
+
+    // 2. Collect read-only allowlist paths strictly inside `$HOME`.
+    let mut ro_candidates: BTreeSet<PathBuf> = BTreeSet::new();
+    for entry in DEFAULT_HOME_ALLOW_READ
+        .iter()
+        .copied()
+        .chain(spec.filesystem.allow_read.iter().map(String::as_str))
+    {
+        let resolved = expand_tilde(entry, Some(&home_str));
+        if resolved != home_dir && resolved.starts_with(&home_dir) {
+            ro_candidates.insert(resolved);
+        }
+    }
+    // Include safe `$PATH` directories under `$HOME` so user-installed CLIs remain runnable.
+    if let Ok(path_env) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_env) {
+            if let Ok(c) = fs::canonicalize(&dir)
+                && c != home_dir
+                && c.starts_with(&home_dir)
+                && c.is_dir()
+            {
+                ro_candidates.insert(c);
+            }
+        }
+    }
+    // Include the parent dir of the resolved target command if it lives inside `$HOME`.
+    if let Some(cmd0) = spec.command.first() {
+        let cmd_path = Path::new(cmd0);
+        let resolved_cmd = if cmd_path.components().count() > 1 {
+            fs::canonicalize(cmd_path).ok()
+        } else {
+            std::env::var_os("PATH").and_then(|paths| {
+                std::env::split_paths(&paths)
+                    .map(|d| d.join(cmd0))
+                    .find(|p| p.is_file())
+                    .and_then(|p| fs::canonicalize(p).ok())
+            })
+        };
+        if let Some(bin_path) = resolved_cmd
+            && let Some(parent) = bin_path.parent()
+            && parent != home_dir
+            && parent.starts_with(&home_dir)
+        {
+            ro_candidates.insert(parent.to_path_buf());
+        }
+    }
+
+    let new_home = PathBuf::from("/tmp/.airlock-new-home");
+    fs::create_dir_all(&new_home)?;
+    mount(
+        Some("tmpfs"),
+        &new_home,
+        Some("tmpfs"),
+        MsFlags::MS_NOSUID | MsFlags::MS_NODEV,
+        Some("size=16m,mode=0755"),
+    )?;
+
+    // Mount read-write paths into `new_home`.
+    for target in &rw_mounted {
+        if let Ok(rel) = target.strip_prefix(&home_dir) {
+            let staged = new_home.join(rel);
+            let Ok(meta) = fs::metadata(target) else {
+                continue;
+            };
+            if meta.is_dir() {
+                fs::create_dir_all(&staged)?;
+                mount(
+                    Some(target),
+                    &staged,
+                    None::<&str>,
+                    MsFlags::MS_BIND | MsFlags::MS_REC,
+                    None::<&str>,
+                )?;
+            } else if meta.is_file() {
+                if let Some(parent) = staged.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                let _ = File::create(&staged)?;
+                mount(
+                    Some(target),
+                    &staged,
+                    None::<&str>,
+                    MsFlags::MS_BIND,
+                    None::<&str>,
+                )?;
+            }
+        }
+    }
+
+    // Mount read-only allowlisted paths into `new_home`, skipping any overlaps with rw or deny_read.
+    let mut ro_mounted: Vec<PathBuf> = Vec::new();
+    for target in ro_candidates {
+        if is_denied_read(&target) {
+            continue;
+        }
+        if let Ok(canon) = fs::canonicalize(&target)
+            && is_denied_read(&canon)
+        {
+            continue;
+        }
+        if rw_mounted
+            .iter()
+            .any(|rw| target.starts_with(rw) || rw.starts_with(&target))
+        {
+            continue;
+        }
+        if ro_mounted.iter().any(|parent| target.starts_with(parent)) {
+            continue;
+        }
+        let Ok(meta) = fs::metadata(&target) else {
+            continue;
+        };
+        let Ok(rel) = target.strip_prefix(&home_dir) else {
+            continue;
+        };
+        let staged = new_home.join(rel);
+        if meta.is_dir() {
+            fs::create_dir_all(&staged)?;
+            if mount(
+                Some(&target),
+                &staged,
+                None::<&str>,
+                MsFlags::MS_BIND | MsFlags::MS_REC,
+                None::<&str>,
+            )
+            .is_ok()
+            {
+                let ro_flags = existing_locked_mount_flags(&staged)
+                    | MsFlags::MS_BIND
+                    | MsFlags::MS_REMOUNT
+                    | MsFlags::MS_RDONLY;
+                let _ = mount(None::<&str>, &staged, None::<&str>, ro_flags, None::<&str>);
+                ro_mounted.push(target);
+            }
+        } else if meta.is_file() {
+            if let Some(parent) = staged.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            if File::create(&staged).is_ok()
+                && mount(
+                    Some(&target),
+                    &staged,
+                    None::<&str>,
+                    MsFlags::MS_BIND,
+                    None::<&str>,
+                )
+                .is_ok()
+            {
+                let ro_flags = existing_locked_mount_flags(&staged)
+                    | MsFlags::MS_BIND
+                    | MsFlags::MS_REMOUNT
+                    | MsFlags::MS_RDONLY;
+                let _ = mount(None::<&str>, &staged, None::<&str>, ro_flags, None::<&str>);
+                ro_mounted.push(target);
+            }
+        }
+    }
+
+    // Bind `new_home` over `$HOME` (preserving child mounts via MS_REC), then clean up staging dir.
+    mount(
+        Some(&new_home),
+        &home_dir,
+        None::<&str>,
+        MsFlags::MS_BIND | MsFlags::MS_REC,
+        None::<&str>,
+    )?;
+    let _ = umount2(&new_home, MntFlags::MNT_DETACH);
+    let _ = fs::remove_dir(&new_home);
+
+    // Re-anchor current working directory inside the new mount namespace (critical if workspace is under `$HOME`).
+    std::env::set_current_dir(&spec.workspace_dir)?;
     Ok(())
 }
 
@@ -1067,7 +1363,7 @@ fn spawn_bidirectional_splice(tcp: TcpStream, unix: StdUnixStream, active: Arc<A
 /// - Opportunistically enables up to **ABI v6** (`IoctlDev` + `AbstractUnixSocket`/`Signal`
 ///   scoping) and emits an explicit stderr warning if the running kernel only supports
 ///   `PartiallyEnforced` (e.g. ABI v3–v5).
-fn apply_landlock(spec: &SandboxSpec) -> Result<(), LinuxSandboxError> {
+fn apply_landlock(spec: &SandboxSpec, devpts_isolated: bool) -> Result<(), LinuxSandboxError> {
     let abi = ABI::V6;
     let mut builder = Ruleset::default();
     if !spec.allow_degraded_sandbox {
@@ -1116,13 +1412,18 @@ fn apply_landlock(spec: &SandboxSpec) -> Result<(), LinuxSandboxError> {
     }
 
     // Optional terminal/null devices and extra user-configured writable paths.
+    // ONLY grant write access to `/dev/pts` and `/dev/ptmx` when a fresh private `devpts`
+    // (`newinstance`) was mounted — NEVER expose host terminals in `/dev/pts/*`!
     let home = std::env::var("HOME").ok();
     let mut optional_writable: Vec<PathBuf> = vec![
         PathBuf::from("/dev/null"),
         PathBuf::from("/dev/zero"),
         PathBuf::from("/dev/tty"),
-        PathBuf::from("/dev/pts"),
     ];
+    if devpts_isolated {
+        optional_writable.push(PathBuf::from("/dev/pts"));
+        optional_writable.push(PathBuf::from("/dev/ptmx"));
+    }
     for w in &spec.filesystem.writable {
         let p = resolve_sandbox_path(w, &spec.workspace_dir, home.as_deref());
         if p != spec.workspace_dir && p != spec.session_tmp_dir && !optional_writable.contains(&p) {

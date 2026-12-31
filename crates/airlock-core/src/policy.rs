@@ -132,6 +132,12 @@ pub struct SecretRule {
     pub allowed_hosts: Vec<String>,
     #[serde(default)]
     pub allow_basic_auth: bool,
+    /// When false (default), Ghost Credentials are ONLY swapped in request headers (and HTTP
+    /// Basic Auth if `allow_basic_auth: true`), NEVER inside URL paths or query strings.
+    /// Keeping URL swapping off by default prevents allowed pages that echo their URL from
+    /// reflecting real secrets back to the agent (SPEC S1).
+    #[serde(default)]
+    pub allow_url_swap: bool,
     #[serde(default = "default_true")]
     pub reject_foreign_credentials: bool,
 }
@@ -149,6 +155,18 @@ pub struct FilesystemConfig {
     pub writable: Vec<String>,
     #[serde(default = "default_true")]
     pub isolate_tool_caches: bool,
+    /// When true (default), `$HOME` is exposed to the sandboxed agent via an **allowlist-only**
+    /// view containing only the workspace, optional `agent_state_dir`, user developer toolchains
+    /// (`~/.cargo/bin`, `~/.rustup`, `~/.nvm`, `~/.local/bin`, `~/.gitconfig`, etc.), and any
+    /// extra entries listed in `allow_read`. All other dotfiles, cloud logins (`~/.claude.json`,
+    /// `~/.config/gcloud`, `~/.azure`), browser profiles, and personal files in `$HOME` are
+    /// completely hidden by default (SPEC S11).
+    #[serde(default = "default_true")]
+    pub isolate_home: bool,
+    /// Additional paths inside `$HOME` to expose read-only when `isolate_home: true`
+    /// (e.g. custom SDK directories or non-secret config files). Never overrides `deny_read`.
+    #[serde(default)]
+    pub allow_read: Vec<String>,
     /// Optional persistent directory for sandboxed agent runtime state (`CLAUDE_CONFIG_DIR`,
     /// `CODEX_HOME`, `XDG_STATE_HOME`, `XDG_DATA_HOME`) so conversation history and
     /// sandbox-specific settings survive across sessions (e.g. `~/.local/share/airlock/my-repo`).
@@ -192,6 +210,9 @@ fn default_deny_read() -> Vec<String> {
         "~/.kube".to_string(),
         "~/.netrc".to_string(),
         "~/.config/gh".to_string(),
+        "~/.config/gcloud".to_string(),
+        "~/.azure".to_string(),
+        "~/.claude.json".to_string(),
         "~/.claude/.credentials.json".to_string(),
         "~/.codex/auth.json".to_string(),
         "~/.npmrc".to_string(),
@@ -200,6 +221,30 @@ fn default_deny_read() -> Vec<String> {
         "~/.pypirc".to_string(),
         "~/.cargo/credentials.toml".to_string(),
         "~/.cargo/credentials".to_string(),
+        "~/.gem/credentials".to_string(),
+        "~/.composer/auth.json".to_string(),
+        "~/.pgpass".to_string(),
+        "~/.my.cnf".to_string(),
+        "~/.vault-token".to_string(),
+        "~/.terraform.d".to_string(),
+        "~/.config/helm".to_string(),
+        "~/.config/doctl".to_string(),
+        "~/.config/op".to_string(),
+        "~/.config/1Password".to_string(),
+        "~/.config/stripe".to_string(),
+        "~/.config/vercel".to_string(),
+        "~/.config/netlify".to_string(),
+        "~/.config/fly".to_string(),
+        "~/.config/sops".to_string(),
+        "~/.config/age".to_string(),
+        "~/.mozilla".to_string(),
+        "~/.librewolf".to_string(),
+        "~/.config/google-chrome".to_string(),
+        "~/.config/chromium".to_string(),
+        "~/.config/BraveSoftware".to_string(),
+        "~/.config/vivaldi".to_string(),
+        "~/.config/opera".to_string(),
+        "~/.config/microsoft-edge".to_string(),
     ]
 }
 
@@ -208,6 +253,8 @@ impl Default for FilesystemConfig {
         Self {
             writable: default_writable(),
             isolate_tool_caches: true,
+            isolate_home: true,
+            allow_read: Vec::new(),
             agent_state_dir: None,
             allow_unix_sockets: false,
             deny_write: default_deny_write(),
@@ -255,6 +302,18 @@ pub struct HostRule {
     /// Note: Ghost Credentials are NEVER swapped over plain HTTP even when `allow_http: true`.
     #[serde(default)]
     pub allow_http: bool,
+    /// On `trusted_infra` LLM API rules, when false (default), Airlock inspects JSON request
+    /// bodies and `anthropic-beta` headers to block server-side outbound side doors (`mcp_servers`,
+    /// `web_fetch`, `web_search`, remote `mcp`/`server_url` tools) that would allow the LLM
+    /// provider to make outbound network calls on the agent's behalf (SPEC S3, S8).
+    /// Note: server-side outbound tools are ALWAYS blocked under `LOCKED_DOWN` even if true.
+    #[serde(default)]
+    pub allow_server_side_tools: bool,
+    /// On `trusted_infra` rules, `require_secret` is mandatory by default so an agent cannot
+    /// exfiltrate data through an LLM provider using an attacker's own API key (SPEC S9).
+    /// Set `allow_unauthenticated: true` only for keyless local/self-hosted endpoints.
+    #[serde(default)]
+    pub allow_unauthenticated: bool,
     #[serde(default)]
     pub taints_as: Option<TaintKind>,
 }
@@ -427,6 +486,7 @@ impl PolicyConfig {
                         ghost_prefix: ghost_prefix.to_string(),
                         allowed_hosts: hosts.into_iter().map(String::from).collect(),
                         allow_basic_auth,
+                        allow_url_swap: false,
                         reject_foreign_credentials: true,
                     },
                 );
@@ -449,6 +509,9 @@ impl PolicyConfig {
         };
 
         for (host, path_prefix, env_name) in llm_endpoints {
+            if !self.secrets.contains_key(env_name) {
+                continue;
+            }
             let has_trusted = self.rules.trusted_infra.iter().any(|r| {
                 r.host.eq_ignore_ascii_case(host) && r.path_prefix.as_deref() == Some(path_prefix)
             });
@@ -457,11 +520,7 @@ impl PolicyConfig {
                     host: host.to_string(),
                     path_prefix: Some(path_prefix.to_string()),
                     methods: vec!["POST".to_string(), "GET".to_string()],
-                    require_secret: if self.secrets.contains_key(env_name) {
-                        Some(env_name.to_string())
-                    } else {
-                        None
-                    },
+                    require_secret: Some(env_name.to_string()),
                     ..Default::default()
                 });
             }
@@ -625,6 +684,42 @@ impl PolicyConfig {
                 )));
             }
         }
+        // Trusted infra rules stay open even under LOCKED_DOWN and do not taint the session,
+        // so they MUST pin a Ghost Credential with `reject_foreign_credentials: true` unless
+        // `allow_unauthenticated: true` is explicitly set (blocks attacker-key LLM exfiltration).
+        for rule in &self.rules.trusted_infra {
+            if rule.allow_unauthenticated {
+                continue;
+            }
+            let Some(req_secret) = &rule.require_secret else {
+                return Err(PolicyError::Invalid(format!(
+                    "rules.trusted_infra['{}'] must set `require_secret` to pin a Ghost Credential (prevents attacker-supplied API keys), or explicitly set `allow_unauthenticated: true`",
+                    rule.host
+                )));
+            };
+            let secret = self.secrets.get(req_secret).ok_or_else(|| {
+                PolicyError::Invalid(format!(
+                    "rules.trusted_infra['{}'] references unknown require_secret '{req_secret}'",
+                    rule.host
+                ))
+            })?;
+            if !secret.reject_foreign_credentials {
+                return Err(PolicyError::Invalid(format!(
+                    "secret '{req_secret}' used by rules.trusted_infra['{}'] must have `reject_foreign_credentials: true`",
+                    rule.host
+                )));
+            }
+            let host_covered = secret
+                .allowed_hosts
+                .iter()
+                .any(|p| host_matches_pattern(&rule.host, p) || p.eq_ignore_ascii_case(&rule.host));
+            if !host_covered {
+                return Err(PolicyError::Invalid(format!(
+                    "secret '{req_secret}' allowed_hosts does not cover rules.trusted_infra['{}']",
+                    rule.host
+                )));
+            }
+        }
         Ok(())
     }
 }
@@ -715,5 +810,21 @@ env:
 "#;
         let cfg = PolicyConfig::from_yaml(yaml).unwrap();
         assert_eq!(cfg.env.passthrough, vec!["NODE_ENV", "RUSTFLAGS"]);
+        assert!(cfg.filesystem.isolate_home);
+    }
+
+    #[test]
+    fn rejects_unauthenticated_trusted_infra_rule_without_require_secret() {
+        let bad_yaml = r#"
+version: 1
+rules:
+  trusted_infra:
+    - host: "api.openai.com"
+      path_prefix: "/v1/responses"
+"#;
+        assert!(
+            PolicyConfig::from_yaml(bad_yaml).is_err(),
+            "trusted_infra without require_secret MUST be rejected by default"
+        );
     }
 }

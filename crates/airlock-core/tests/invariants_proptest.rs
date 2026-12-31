@@ -164,13 +164,14 @@ proptest! {
             "GITHUB_TOKEN".into(),
             ghost.clone(),
             SecretValue::new(real.clone()),
-            SecretRule {
-                source_env: "REAL_GITHUB_TOKEN".into(),
-                ghost_prefix: "al_ghost_gh_".into(),
-                allowed_hosts: vec!["api.github.com".into()],
-                allow_basic_auth: true,
-                reject_foreign_credentials: true,
-            },
+                SecretRule {
+                    source_env: "REAL_GITHUB_TOKEN".into(),
+                    ghost_prefix: "al_ghost_gh_".into(),
+                    allowed_hosts: vec!["api.github.com".into()],
+                    allow_basic_auth: true,
+                    allow_url_swap: false,
+                    reject_foreign_credentials: true,
+                },
         )]);
 
         let header = format!("Bearer {ghost}");
@@ -254,5 +255,50 @@ proptest! {
             "plain HTTP with ghost secret was unexpectedly allowed for {method} {host}{path}: {:?}",
             out.decision
         );
+    }
+
+    /// S1: `StreamScrubber` NEVER lets a real secret slip through across ANY arbitrary chunking
+    /// split (even 1-byte chunks or mid-token boundaries).
+    #[test]
+    fn prop_stream_scrubber_never_leaks_across_arbitrary_chunk_splits(
+        entropy in any::<[u8; 24]>(),
+        real_suffix in "[A-Za-z0-9_-]{12,28}",
+        prefix in "[a-z0-9 ]{0,20}",
+        suffix in "[a-z0-9 ]{0,20}",
+        chunk_sizes in prop::collection::vec(1usize..=8usize, 1..40),
+    ) {
+        let ghost = generate_ghost_token("al_ghost_gh_", &entropy);
+        let real = format!("ghp_REAL_{real_suffix}");
+        let vault = SecretVault::new(vec![SecretBinding::new(
+            "GITHUB_TOKEN".into(),
+            ghost.clone(),
+            SecretValue::new(real.clone()),
+            SecretRule {
+                source_env: "REAL_GITHUB_TOKEN".into(),
+                ghost_prefix: "al_ghost_gh_".into(),
+                allowed_hosts: vec!["api.github.com".into()],
+                allow_basic_auth: true,
+                allow_url_swap: false,
+                reject_foreign_credentials: true,
+            },
+        )]);
+
+        let payload = format!("{prefix}{real}{suffix}");
+        let mut scrubber = vault.stream_scrubber();
+        let mut out = Vec::new();
+        let bytes = payload.as_bytes();
+        let mut pos = 0usize;
+        let mut idx = 0usize;
+        while pos < bytes.len() {
+            let sz = chunk_sizes[idx % chunk_sizes.len()];
+            let end = (pos + sz).min(bytes.len());
+            out.extend_from_slice(&scrubber.push_chunk(&bytes[pos..end]));
+            pos = end;
+            idx += 1;
+        }
+        out.extend_from_slice(&scrubber.finish());
+        let out_str = String::from_utf8(out).unwrap();
+        prop_assert!(!out_str.contains(&real), "real secret leaked across chunks: {out_str}");
+        prop_assert!(out_str.contains(&ghost));
     }
 }

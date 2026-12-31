@@ -30,6 +30,10 @@ secrets:
 filesystem:
   writable: ["./"]
   isolate_tool_caches: true
+  # Allowlist-only $HOME view (hides ~/.claude.json, ~/.config/gcloud, ~/.azure, browser
+  # profiles, and personal files while keeping developer toolchains and the workspace accessible).
+  isolate_home: true
+  allow_read: []
   # Optional persistent directory for sandboxed agent conversation history & settings
   # (e.g. "~/.local/share/airlock/my-project"). Leave null/omitted for ephemeral sessions.
   agent_state_dir: null
@@ -50,6 +54,9 @@ filesystem:
     - "~/.kube"
     - "~/.netrc"
     - "~/.config/gh"
+    - "~/.config/gcloud"
+    - "~/.azure"
+    - "~/.claude.json"
     - "~/.claude/.credentials.json"
     - "~/.codex/auth.json"
     - "~/.npmrc"
@@ -58,6 +65,10 @@ filesystem:
     - "~/.pypirc"
     - "~/.cargo/credentials.toml"
     - "~/.cargo/credentials"
+    - "~/.mozilla"
+    - "~/.config/google-chrome"
+    - "~/.config/chromium"
+    - "~/.config/BraveSoftware"
 
 rules:
   trusted_infra:
@@ -67,8 +78,8 @@ rules:
     - host: "api.anthropic.com"
       path_prefix: "/api/"
       require_secret: "ANTHROPIC_API_KEY"
-    - host: "api.openai.com"
-      path_prefix: "/v1/responses"
+    # To also allow OpenAI, add an OPENAI_API_KEY secret above with
+    # `reject_foreign_credentials: true` and `require_secret: "OPENAI_API_KEY"` here.
 
   private_sources:
     - host: "staging-api.internal"
@@ -124,9 +135,6 @@ rules:
         methods: ["POST", "GET"]
       - host: "api.anthropic.com"
         path_prefix: "/api/"
-        methods: ["POST", "GET"]
-      - host: "api.openai.com"
-        path_prefix: "/v1/responses"
         methods: ["POST", "GET"]
       - host: "api.github.com"
         path_prefix: "/repos/my-org/"
