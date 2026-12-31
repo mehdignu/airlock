@@ -401,27 +401,42 @@ async fn run_agent(
         run_tcp_backed(&sandbox_spec, Arc::clone(&state), !no_sandbox).await
     };
 
-    // 6. Immediately quarantine/remove any previously non-existent `deny_write` persistence
-    //    files created during the session (e.g. `.envrc`, `.mcp.json`, `.vscode/tasks.json`,
-    //    `.claude/settings.json`, `airlock.yaml`) before returning control to the user's shell (SPEC S11).
-    let quarantined = persistence_before.quarantine_created_deny_write(&session_id);
-    if !quarantined.is_empty() {
-        for item in &quarantined {
-            match &item.quarantined_to {
-                Some(dest) => eprintln!(
-                    "[airlock] SECURITY VIOLATION: sandboxed agent created protected deny_write path '{}'; quarantined to '{}' before exiting.",
-                    item.original.display(),
-                    dest.display()
-                ),
-                None => eprintln!(
-                    "[airlock] SECURITY VIOLATION: sandboxed agent created protected deny_write path '{}'; removed before exiting.",
-                    item.original.display()
-                ),
-            }
+    // 6. Quarantine any previously non-existent `deny_write` persistence files or newly
+    //    created nested `.git` repositories before returning control to the user's shell (SPEC S11).
+    //    Directories (such as `sub/.git`) are renamed in place rather than deleted so zero
+    //    git history is lost.
+    let quarantine_report = persistence_before.quarantine_created_deny_write(&session_id);
+    for item in &quarantine_report.quarantined {
+        match &item.quarantined_to {
+            Some(dest) => eprintln!(
+                "[airlock] SECURITY VIOLATION: sandboxed agent created protected path '{}'; quarantined to '{}' before exiting (no files deleted).",
+                item.original.display(),
+                dest.display()
+            ),
+            None => eprintln!(
+                "[airlock] SECURITY VIOLATION: sandboxed agent planted protected symlink '{}'; unlinked before exiting.",
+                item.original.display()
+            ),
         }
-        if !(190..=193).contains(&exit_code) {
-            exit_code = 194;
-        }
+    }
+    if quarantine_report.post_scan_flood_detected {
+        eprintln!(
+            "[airlock] SECURITY VIOLATION: workspace directory count exceeded post-run nested-.git scan cap (possible directory-flood evasion); review workspace before running unsandboxed git commands."
+        );
+    }
+    if !quarantine_report.unverified_git_notices.is_empty() {
+        let paths: Vec<String> = quarantine_report
+            .unverified_git_notices
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect();
+        eprintln!(
+            "[airlock] SECURITY NOTICE: pre-scan was truncated on a large workspace; review these nested .git paths before running git unsandboxed (not auto-renamed): {}",
+            paths.join(", ")
+        );
+    }
+    if quarantine_report.has_violation() && !(190..=193).contains(&exit_code) {
+        exit_code = 194;
     }
 
     // 7. Post-run persistence audit warning if build/CI files changed during LOCKED_DOWN (SPEC S11).

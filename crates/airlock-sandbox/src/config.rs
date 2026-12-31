@@ -185,15 +185,36 @@ pub fn build_child_env(
         let cargo_home = cache.join("cargo");
         let npm_cache = cache.join("npm");
         let pip_cache = cache.join("pip");
-        let _ = std::fs::create_dir_all(&tmp);
-        let _ = std::fs::create_dir_all(&cargo_home);
-        let _ = std::fs::create_dir_all(&npm_cache);
-        let _ = std::fs::create_dir_all(&pip_cache);
+        let agent_state = spec.session_tmp_dir.join("agent-state");
+        let claude_dir = agent_state.join("claude");
+        let codex_dir = agent_state.join("codex");
+        let xdg_state = agent_state.join("xdg-state");
+        let xdg_data = agent_state.join("xdg-data");
+        for dir in [
+            &tmp,
+            &cargo_home,
+            &npm_cache,
+            &pip_cache,
+            &claude_dir,
+            &codex_dir,
+            &xdg_state,
+            &xdg_data,
+        ] {
+            let _ = std::fs::create_dir_all(dir);
+        }
 
         env.retain(|(k, _)| {
             !matches!(
                 k.as_str(),
-                "TMPDIR" | "CARGO_HOME" | "NPM_CONFIG_CACHE" | "PIP_CACHE_DIR" | "XDG_CACHE_HOME"
+                "TMPDIR"
+                    | "CARGO_HOME"
+                    | "NPM_CONFIG_CACHE"
+                    | "PIP_CACHE_DIR"
+                    | "XDG_CACHE_HOME"
+                    | "XDG_STATE_HOME"
+                    | "XDG_DATA_HOME"
+                    | "CLAUDE_CONFIG_DIR"
+                    | "CODEX_HOME"
             )
         });
         env.push(("TMPDIR".into(), tmp.to_string_lossy().into_owned()));
@@ -212,6 +233,22 @@ pub fn build_child_env(
         env.push((
             "XDG_CACHE_HOME".into(),
             cache.to_string_lossy().into_owned(),
+        ));
+        env.push((
+            "XDG_STATE_HOME".into(),
+            xdg_state.to_string_lossy().into_owned(),
+        ));
+        env.push((
+            "XDG_DATA_HOME".into(),
+            xdg_data.to_string_lossy().into_owned(),
+        ));
+        env.push((
+            "CLAUDE_CONFIG_DIR".into(),
+            claude_dir.to_string_lossy().into_owned(),
+        ));
+        env.push((
+            "CODEX_HOME".into(),
+            codex_dir.to_string_lossy().into_owned(),
         ));
     }
 
@@ -272,6 +309,14 @@ mod tests {
         assert_eq!(get("HOME"), Some("/home/dev"));
         assert_eq!(get("NODE_ENV"), Some("development"));
         assert_eq!(get("ANTHROPIC_API_KEY"), Some("sk-ant-alghost-abc"));
+        assert!(
+            get("CLAUDE_CONFIG_DIR").is_some_and(|v| v.contains("agent-state/claude")),
+            "CLAUDE_CONFIG_DIR should be redirected into isolated session dir"
+        );
+        assert!(
+            get("CODEX_HOME").is_some_and(|v| v.contains("agent-state/codex")),
+            "CODEX_HOME should be redirected into isolated session dir"
+        );
 
         // Unlisted host secrets & dangerous IPC vars MUST be stripped!
         assert!(!has("REAL_ANTHROPIC_API_KEY"));

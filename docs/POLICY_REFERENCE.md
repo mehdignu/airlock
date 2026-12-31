@@ -73,7 +73,7 @@ Never write real secret values in `airlock.yaml`. Reference only the host enviro
 | Field | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `writable` | `string[]` | `["./"]` | Directories writable inside the sandbox (in addition to Airlock's ephemeral session temp dir). |
-| `isolate_tool_caches` | `bool` | `true` | Redirects `CARGO_HOME`, `NPM_CONFIG_CACHE`, `PIP_CACHE_DIR`, `TMPDIR`, and `XDG_CACHE_HOME` into the ephemeral session dir. |
+| `isolate_tool_caches` | `bool` | `true` | Redirects `CARGO_HOME`, `NPM_CONFIG_CACHE`, `PIP_CACHE_DIR`, `TMPDIR`, `XDG_CACHE_HOME`, `XDG_STATE_HOME`, `XDG_DATA_HOME`, `CLAUDE_CONFIG_DIR`, and `CODEX_HOME` into the ephemeral session dir so agents write session state cleanly while host `~/.claude`/`~/.codex` stay read-only. |
 | `allow_unix_sockets` | `bool` | `false` | When `false` (default), Linux `seccomp-bpf` blocks `socket(AF_UNIX, ...)` (anonymous `socketpair` remains allowed) so host Unix sockets in `$HOME` (1Password, Docker Desktop) or `/run` cannot be reached. Set `true` only if an in-sandbox workload needs local Unix sockets. |
 | `deny_write` | `string[]` | `.git/config`, `.git/hooks`, `.gitmodules`, `airlock.yaml`, `.envrc`, `.mcp.json`, `.vscode/tasks.json`, `.claude/settings.json` | Paths protected read-only (or masked) even inside the workspace, with parent directories anchored against rename bypasses and symlink-safe post-run quarantine (including newly created nested `.git` repos). |
 | `deny_read` | `string[]` | `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `~/.netrc`, `~/.config/gh` | Host credential stores masked unreadable inside the sandbox. |

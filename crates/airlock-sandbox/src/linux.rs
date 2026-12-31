@@ -8,7 +8,7 @@
 
 #![cfg(target_os = "linux")]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::CString;
 use std::fs::{self, File};
 use std::io::{IoSlice, IoSliceMut, Read, Write};
@@ -529,7 +529,12 @@ fn setup_mount_namespace(spec: &SandboxSpec) -> Result<(), LinuxSandboxError> {
     let mut ro_bind_targets: BTreeSet<PathBuf> = BTreeSet::new();
     let mut mask_leaf_targets: BTreeSet<PathBuf> = BTreeSet::new();
 
-    collect_existing_git_protections(&spec.workspace_dir, &mut anchor_dirs, &mut ro_bind_targets);
+    if collect_existing_git_protections(&spec.workspace_dir, &mut anchor_dirs, &mut ro_bind_targets)
+    {
+        eprintln!(
+            "[airlock-sandbox] warning: workspace exceeded 200,000 directories during pre-launch nested-.git mount scan; deeply nested .git repos beyond this cap may not be mount-protected."
+        );
+    }
 
     for entry in &spec.filesystem.deny_write {
         let target = resolve_sandbox_path(entry, &spec.workspace_dir, home.as_deref());
@@ -588,27 +593,32 @@ fn setup_mount_namespace(spec: &SandboxSpec) -> Result<(), LinuxSandboxError> {
     Ok(())
 }
 
-/// Walks `workspace_dir` without following symlinks to discover pre-existing top-level `.git`,
-/// nested `.git` repos/worktree pointer files, and `.git/modules/**/config|hooks` so they are
-/// anchored against rename and read-only bind-mounted before launching the sandboxed child.
+/// Breadth-first scan of `workspace_dir` without following symlinks to discover pre-existing
+/// top-level `.git`, nested `.git` repos/worktree pointer files, and `.git/modules/**/config|hooks`
+/// so they are anchored against rename and read-only bind-mounted before launching the child.
+/// Only **directories** count toward the scan cap (non-`.git` regular files are skipped via `d_type`).
+/// Returns `true` if the scan hit the directory cap.
 fn collect_existing_git_protections(
     workspace_dir: &Path,
     anchor_dirs: &mut BTreeSet<PathBuf>,
     ro_bind_targets: &mut BTreeSet<PathBuf>,
-) {
-    const MAX_ENTRIES: usize = 100_000;
-    let mut visited = 0usize;
-    let mut stack = vec![workspace_dir.to_path_buf()];
+) -> bool {
+    const MAX_DIRS: usize = 200_000;
+    let mut dirs_visited = 0usize;
+    let mut truncated = false;
+    let mut queue = VecDeque::new();
+    queue.push_back(workspace_dir.to_path_buf());
 
-    while let Some(dir) = stack.pop() {
+    while let Some(dir) = queue.pop_front() {
+        dirs_visited += 1;
+        if dirs_visited > MAX_DIRS {
+            truncated = true;
+            break;
+        }
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
         };
         for entry in entries.flatten() {
-            visited += 1;
-            if visited > MAX_ENTRIES {
-                return;
-            }
             let name = entry.file_name();
             let Ok(ft) = entry.file_type() else {
                 continue;
@@ -645,8 +655,9 @@ fn collect_existing_git_protections(
                             &modules_dir,
                             anchor_dirs,
                             ro_bind_targets,
-                            &mut visited,
-                            MAX_ENTRIES,
+                            &mut dirs_visited,
+                            MAX_DIRS,
+                            &mut truncated,
                         );
                     }
                 } else if ft.is_file() && !ft.is_symlink() {
@@ -657,10 +668,12 @@ fn collect_existing_git_protections(
             }
 
             if ft.is_dir() && !ft.is_symlink() {
-                stack.push(path);
+                queue.push_back(path);
             }
         }
     }
+
+    truncated
 }
 
 fn collect_git_modules_protections(
@@ -668,20 +681,23 @@ fn collect_git_modules_protections(
     modules_dir: &Path,
     anchor_dirs: &mut BTreeSet<PathBuf>,
     ro_bind_targets: &mut BTreeSet<PathBuf>,
-    visited: &mut usize,
-    max_entries: usize,
+    dirs_visited: &mut usize,
+    max_dirs: usize,
+    truncated: &mut bool,
 ) {
     anchor_dirs.insert(modules_dir.to_path_buf());
-    let mut stack = vec![modules_dir.to_path_buf()];
-    while let Some(dir) = stack.pop() {
+    let mut queue = VecDeque::new();
+    queue.push_back(modules_dir.to_path_buf());
+    while let Some(dir) = queue.pop_front() {
+        *dirs_visited += 1;
+        if *dirs_visited > max_dirs {
+            *truncated = true;
+            return;
+        }
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
         };
         for entry in entries.flatten() {
-            *visited += 1;
-            if *visited > max_entries {
-                return;
-            }
             let name = entry.file_name();
             let Ok(ft) = entry.file_type() else {
                 continue;
@@ -703,7 +719,7 @@ fn collect_git_modules_protections(
                 continue;
             }
             if ft.is_dir() && !ft.is_symlink() {
-                stack.push(path);
+                queue.push_back(path);
             }
         }
     }
