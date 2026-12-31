@@ -143,6 +143,24 @@ pub fn path_matches_prefix(canonical_path: &str, prefix: &str) -> bool {
     }
 }
 
+/// Checks whether `canonical_path` matches `suffix` on a leading path segment boundary.
+///
+/// For example:
+/// - suffix `/git-upload-pack` matches `/my-org/repo.git/git-upload-pack` and `/git-upload-pack`,
+///   NOT `/my-org/repo.git/evil-git-upload-pack` or `/my-org/repo.git/git-upload-pack/extra`.
+pub fn path_matches_suffix(canonical_path: &str, suffix: &str) -> bool {
+    let bare_suffix = suffix.trim_end_matches('/');
+    if bare_suffix.is_empty() || !bare_suffix.starts_with('/') {
+        return false;
+    }
+    let bare_path = if canonical_path.len() > 1 {
+        canonical_path.trim_end_matches('/')
+    } else {
+        canonical_path
+    };
+    bare_path == bare_suffix || bare_path.ends_with(bare_suffix)
+}
+
 /// Matches a normalized hostname against a policy pattern (`*`, `*.example.com`, or exact host).
 pub fn host_matches_pattern(normalized_host: &str, pattern: &str) -> bool {
     let pat = pattern.trim().trim_end_matches('.').to_ascii_lowercase();
@@ -207,6 +225,27 @@ mod tests {
         assert!(!path_matches_prefix(
             "/repos/my-org-evil/app",
             "/repos/my-org/"
+        ));
+    }
+
+    #[test]
+    fn path_suffix_respects_segment_boundaries() {
+        assert!(path_matches_suffix(
+            "/my-org/app.git/git-upload-pack",
+            "/git-upload-pack"
+        ));
+        assert!(path_matches_suffix("/git-upload-pack", "/git-upload-pack"));
+        assert!(!path_matches_suffix(
+            "/my-org/app.git/evil-git-upload-pack",
+            "/git-upload-pack"
+        ));
+        assert!(!path_matches_suffix(
+            "/my-org/app.git/git-receive-pack",
+            "/git-upload-pack"
+        ));
+        assert!(!path_matches_suffix(
+            "/my-org/app.git/git-upload-pack/extra",
+            "/git-upload-pack"
         ));
     }
 

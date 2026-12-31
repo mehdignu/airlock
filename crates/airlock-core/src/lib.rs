@@ -20,7 +20,7 @@ pub use engine::{
 pub use ip::{IpValidationOptions, SsrfViolation, validate_upstream_ip};
 pub use mcp::{MAX_MCP_BODY_BYTES, McpCall, McpError, McpInspectionOutcome, inspect_mcp_request};
 pub use path::{
-    PathError, host_matches_pattern, normalize_host, path_matches_prefix,
+    PathError, host_matches_pattern, normalize_host, path_matches_prefix, path_matches_suffix,
     validate_and_canonicalize_path,
 };
 pub use policy::{

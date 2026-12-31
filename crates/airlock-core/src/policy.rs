@@ -6,7 +6,9 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::budget::AutonomyBudget;
-use crate::path::{host_matches_pattern, path_matches_prefix, validate_and_canonicalize_path};
+use crate::path::{
+    host_matches_pattern, path_matches_prefix, path_matches_suffix, validate_and_canonicalize_path,
+};
 use crate::taint::{TaintKind, TaintState};
 
 #[derive(Debug, Error)]
@@ -163,6 +165,7 @@ fn default_deny_write() -> Vec<String> {
     vec![
         ".git/config".to_string(),
         ".git/hooks".to_string(),
+        ".gitmodules".to_string(),
         "airlock.yaml".to_string(),
         ".envrc".to_string(),
         ".mcp.json".to_string(),
@@ -220,6 +223,8 @@ pub struct HostRule {
     #[serde(default)]
     pub path_prefix: Option<String>,
     #[serde(default)]
+    pub path_suffix: Option<String>,
+    #[serde(default)]
     pub methods: Vec<String>,
     #[serde(default)]
     pub require_secret: Option<String>,
@@ -239,6 +244,11 @@ impl HostRule {
         }
         if let Some(prefix) = &self.path_prefix
             && !path_matches_prefix(canonical_path, prefix)
+        {
+            return false;
+        }
+        if let Some(suffix) = &self.path_suffix
+            && !path_matches_suffix(canonical_path, suffix)
         {
             return false;
         }
@@ -461,16 +471,19 @@ impl PolicyConfig {
         }
 
         // When generating a blank starter template (`airlock init`), include:
-        // - GitHub hosts in `private_sources` (matching the starter `GITHUB_TOKEN` secret)
-        //   plus read-only `GET`/`HEAD` in `on_lockdown.allow` (users can scope `path_prefix`
-        //   to their org, e.g. `/repos/my-org/`).
+        // - Read-only GitHub rules (`GET`/`HEAD` on `api.github.com` & `github.com`, plus
+        //   `POST /*/git-upload-pack` for `git fetch`/`pull`/`clone`) marked `taints_as: BOTH`
+        //   so reading external GitHub issues/PRs immediately enters `LOCKED_DOWN` and unscoped
+        //   writes (such as `POST /gists` or `git-receive-pack`) are denied by default. Users
+        //   who want write access explicitly add a repo-scoped rule (`path_prefix: "/repos/org/repo/"`).
         // - Read-only package registries in both `package_registries` and `on_lockdown.allow`
         //   so `npm`/`cargo`/`pip` installs work out of the box even with `initial_taint: PRIVATE_ONLY`.
         if is_blank_template {
             for gh_host in ["api.github.com", "github.com"] {
                 self.rules.private_sources.push(HostRule {
                     host: gh_host.to_string(),
-                    taints_as: Some(TaintKind::Private),
+                    methods: vec!["GET".to_string(), "HEAD".to_string()],
+                    taints_as: Some(TaintKind::Both),
                     ..Default::default()
                 });
                 self.rules.on_lockdown.allow.push(HostRule {
@@ -479,6 +492,21 @@ impl PolicyConfig {
                     ..Default::default()
                 });
             }
+            // Git smart-HTTP `git fetch`/`git pull`/`git clone` requires `POST /*/git-upload-pack`
+            // (while `git push` uses `/git-receive-pack` and remains denied).
+            self.rules.private_sources.push(HostRule {
+                host: "github.com".to_string(),
+                path_suffix: Some("/git-upload-pack".to_string()),
+                methods: vec!["POST".to_string()],
+                taints_as: Some(TaintKind::Both),
+                ..Default::default()
+            });
+            self.rules.on_lockdown.allow.push(HostRule {
+                host: "github.com".to_string(),
+                path_suffix: Some("/git-upload-pack".to_string()),
+                methods: vec!["POST".to_string()],
+                ..Default::default()
+            });
             for reg in [
                 "registry.npmjs.org",
                 "crates.io",
@@ -542,6 +570,11 @@ impl PolicyConfig {
             if let Some(prefix) = &rule.path_prefix {
                 validate_and_canonicalize_path(prefix).map_err(|e| {
                     PolicyError::Invalid(format!("invalid path_prefix '{prefix}': {e}"))
+                })?;
+            }
+            if let Some(suffix) = &rule.path_suffix {
+                validate_and_canonicalize_path(suffix).map_err(|e| {
+                    PolicyError::Invalid(format!("invalid path_suffix '{suffix}': {e}"))
                 })?;
             }
             if let Some(req_secret) = &rule.require_secret

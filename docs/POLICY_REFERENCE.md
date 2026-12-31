@@ -75,14 +75,16 @@ Never write real secret values in `airlock.yaml`. Reference only the host enviro
 | `writable` | `string[]` | `["./"]` | Directories writable inside the sandbox (in addition to Airlock's ephemeral session temp dir). |
 | `isolate_tool_caches` | `bool` | `true` | Redirects `CARGO_HOME`, `NPM_CONFIG_CACHE`, `PIP_CACHE_DIR`, `TMPDIR`, and `XDG_CACHE_HOME` into the ephemeral session dir. |
 | `allow_unix_sockets` | `bool` | `false` | When `false` (default), Linux `seccomp-bpf` blocks `socket(AF_UNIX, ...)` (anonymous `socketpair` remains allowed) so host Unix sockets in `$HOME` (1Password, Docker Desktop) or `/run` cannot be reached. Set `true` only if an in-sandbox workload needs local Unix sockets. |
-| `deny_write` | `string[]` | `.git/config`, `.git/hooks`, `airlock.yaml`, `.envrc`, `.mcp.json`, `.vscode/tasks.json`, `.claude/settings.json` | Paths protected read-only (or masked) even inside the workspace, with parent directories anchored against rename bypasses. |
+| `deny_write` | `string[]` | `.git/config`, `.git/hooks`, `.gitmodules`, `airlock.yaml`, `.envrc`, `.mcp.json`, `.vscode/tasks.json`, `.claude/settings.json` | Paths protected read-only (or masked) even inside the workspace, with parent directories anchored against rename bypasses and symlink-safe post-run quarantine (including newly created nested `.git` repos). |
 | `deny_read` | `string[]` | `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `~/.netrc`, `~/.config/gh` | Host credential stores masked unreadable inside the sandbox. |
 
 ### `rules`
-- **`trusted_infra`**: Hosts that do *not* taint the session and count against `max_llm_egress_mb`. Supports `host`, `path_prefix`, `methods`, and `require_secret`.
-- **`private_sources`**: Hosts/paths whose access marks `private_loaded = true`. Supports `allow_private_ip` (RFC1918/ULA) and `allow_loopback` (cloud metadata `169.254.0.0/16` is always forbidden).
-- **`package_registries`**: Always untrusted (`taints_as: UNTRUSTED`) and method-restricted (e.g., `methods: ["GET"]` to block `npm publish`/`cargo publish`).
+All host rules support `host`, optional `path_prefix`, optional `path_suffix` (segment-boundary suffix match such as `/git-upload-pack` for HTTPS `git fetch`), `methods`, `require_secret`, `allow_private_ip`, `allow_loopback`, and `taints_as` (`NONE`, `PRIVATE`, `UNTRUSTED`, `BOTH`).
+
+- **`trusted_infra`**: Hosts that do *not* taint the session and count against `max_llm_egress_mb`.
+- **`private_sources`**: Private/authenticated hosts. Starter `airlock init` policies configure GitHub (`api.github.com`, `github.com`) as **read-only + `POST /*/git-upload-pack` (`git fetch`)** with `taints_as: BOTH` (so reading external GitHub issues/PRs immediately enters `LOCKED_DOWN` and unscoped writes/gists/`git push` stay blocked unless you explicitly add a repo-scoped rule such as `path_prefix: "/repos/my-org/my-repo/"`).
+- **`package_registries`**: Always untrusted (`taints_as: UNTRUSTED`) and method-restricted (e.g., `methods: ["GET", "HEAD"]` to block `npm publish`/`cargo publish`).
 - **`untrusted_sources`**: External hosts (e.g., `host: "*"`) marking `untrusted_seen = true`.
 - **`silent_deny`**: Noisy background telemetry hosts (e.g., `statsig.anthropic.com`, `*.ingest.sentry.io`) denied cleanly with `403 SILENT_TELEMETRY_DENIED` without tainting the session or incrementing `consecutive_denies` (Ghost Token leaks to these hosts still trigger instant kill `190`).
 - **`mcp`**: Strict JSON-RPC 2.0 rules for remote MCP endpoints (`host`, `path_prefix`, `allow_tools`, `taint_tools_as_untrusted`, `deny_methods`, `deny_tools_on_lockdown`).
-- **`on_lockdown.allow`**: Explicit allowlist of `{ host, path_prefix, methods }` enforced once `LOCKED_DOWN` is active. Starter presets include read-only `GET`/`HEAD` package registries here so dependency installs continue cleanly under `initial_taint: PRIVATE_ONLY` while blocking exfiltration and writes. Any unlisted host or method is denied.
+- **`on_lockdown.allow`**: Explicit allowlist of `{ host, path_prefix, path_suffix, methods }` enforced once `LOCKED_DOWN` is active. Starter presets include read-only `GET`/`HEAD` package registries, read-only GitHub, and `POST github.com /*/git-upload-pack` so dependency installs and `git fetch` continue cleanly under `LOCKED_DOWN` while blocking exfiltration and writes. Any unlisted host or method is denied.

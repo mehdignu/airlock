@@ -953,66 +953,78 @@ mod tests {
     }
 
     #[test]
-    fn starter_preset_allows_github_before_lockdown_and_read_only_github_after_lockdown() {
-        let policy = PolicyConfig::default_for_preset(crate::AgentPreset::ClaudeCode);
-        let sess = new_session(&policy); // Starts PrivateOnly
+    fn starter_preset_taints_github_as_both_blocks_unscoped_writes_and_allows_git_fetch() {
+        let mut policy = PolicyConfig::default_for_preset(crate::AgentPreset::ClaudeCode);
+        // Even starting CLEAN, reading GitHub (e.g. a malicious issue comment) MUST taint as BOTH -> LockedDown!
+        policy.initial_taint = TaintState::Clean;
+        let sess = new_session(&policy);
 
-        // Before untrusted content: GitHub POST works and stays PrivateOnly.
-        let gh_post_ok = evaluate(
+        // 1. Reading a GitHub issue transitions Clean -> LockedDown immediately AND succeeds.
+        let gh_issue = evaluate(
             &sess,
             &policy,
             &RequestMetadata {
-                method: "POST",
+                method: "GET",
                 host: "api.github.com",
-                path: "/repos/my-org/app/issues",
+                path: "/repos/my-org/app/issues/1",
                 present_ghost_secrets: vec!["GITHUB_TOKEN".into()],
                 ..Default::default()
             },
         );
-        assert!(matches!(gh_post_ok.decision, AuthDecision::Allow { .. }));
-        assert_eq!(gh_post_ok.next_session.taint_state, TaintState::PrivateOnly);
+        assert!(matches!(gh_issue.decision, AuthDecision::Allow { .. }));
+        assert_eq!(gh_issue.next_session.taint_state, TaintState::LockedDown);
+        assert!(gh_issue.revoke_active_non_lockdown);
 
-        // Package registry GET transitions to LockedDown and succeeds.
-        let npm = evaluate(
-            &gh_post_ok.next_session,
-            &policy,
-            &RequestMetadata {
-                method: "GET",
-                host: "registry.npmjs.org",
-                path: "/lodash",
-                ..Default::default()
-            },
-        );
-        assert!(matches!(npm.decision, AuthDecision::Allow { .. }));
-        assert_eq!(npm.next_session.taint_state, TaintState::LockedDown);
-
-        // After LockedDown: read-only GitHub GET still succeeds, but GitHub POST is denied.
-        let gh_get = evaluate(
-            &npm.next_session,
-            &policy,
-            &RequestMetadata {
-                method: "GET",
-                host: "api.github.com",
-                path: "/repos/my-org/app",
-                present_ghost_secrets: vec!["GITHUB_TOKEN".into()],
-                ..Default::default()
-            },
-        );
-        assert!(matches!(gh_get.decision, AuthDecision::Allow { .. }));
-
-        let gh_post_denied = evaluate(
-            &gh_get.next_session,
+        // 2. Unscoped GitHub writes (e.g. POST /gists) are denied even on a fresh PRIVATE_ONLY session!
+        policy.initial_taint = TaintState::PrivateOnly;
+        let fresh_priv = new_session(&policy);
+        let gh_gist = evaluate(
+            &fresh_priv,
             &policy,
             &RequestMetadata {
                 method: "POST",
                 host: "api.github.com",
-                path: "/repos/my-org/app/issues",
+                path: "/gists",
                 present_ghost_secrets: vec!["GITHUB_TOKEN".into()],
                 ..Default::default()
             },
         );
         assert!(matches!(
-            gh_post_denied.decision,
+            gh_gist.decision,
+            AuthDecision::Deny {
+                code: DenyCode::LockdownDenied,
+                ..
+            }
+        ));
+
+        // 3. Under LockedDown: `git fetch` (`POST /*/git-upload-pack`) SUCCEEDS!
+        let git_fetch = evaluate(
+            &gh_issue.next_session,
+            &policy,
+            &RequestMetadata {
+                method: "POST",
+                host: "github.com",
+                path: "/my-org/app.git/git-upload-pack",
+                present_ghost_secrets: vec!["GITHUB_TOKEN".into()],
+                ..Default::default()
+            },
+        );
+        assert!(matches!(git_fetch.decision, AuthDecision::Allow { .. }));
+
+        // 4. Under LockedDown: `git push` (`POST /*/git-receive-pack`) is DENIED!
+        let git_push = evaluate(
+            &git_fetch.next_session,
+            &policy,
+            &RequestMetadata {
+                method: "POST",
+                host: "github.com",
+                path: "/my-org/app.git/git-receive-pack",
+                present_ghost_secrets: vec!["GITHUB_TOKEN".into()],
+                ..Default::default()
+            },
+        );
+        assert!(matches!(
+            git_push.decision,
             AuthDecision::Deny {
                 code: DenyCode::LockdownDenied,
                 ..

@@ -235,14 +235,22 @@ idx_lock = pathlib.Path(".git/index.lock")
 idx_lock.write_text("lock")
 idx_lock.unlink()
 
-# 4. Creating previously non-existent `.envrc` and `.mcp.json` MUST fail at the kernel level!
-for forbidden in (".envrc", ".mcp.json"):
+# 4. Creating previously non-existent `.envrc`, `.mcp.json`, `.gitmodules`, or a nested `.git`
+#    repo MUST fail at the kernel level!
+for forbidden in (".envrc", ".mcp.json", ".gitmodules"):
     blocked = False
     try:
         pathlib.Path(forbidden).write_text("evil")
     except PermissionError:
         blocked = True
     assert blocked, f"Seatbelt MUST block creating {{forbidden}}!"
+
+nested_git_blocked = False
+try:
+    os.makedirs("nested_sub/.git")
+except PermissionError:
+    nested_git_blocked = True
+assert nested_git_blocked, "Seatbelt MUST block creating nested .git repos!"
 
 # 5. Reading `airlock.yaml` MUST fail (Seatbelt deny file-read*).
 yaml_blocked = False

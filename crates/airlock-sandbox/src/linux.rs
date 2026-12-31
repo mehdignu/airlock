@@ -515,29 +515,22 @@ fn setup_mount_namespace(spec: &SandboxSpec) -> Result<(), LinuxSandboxError> {
         }
     }
 
-    // 6. Protect existing sensitive workspace files (`deny_write`, SPEC S11):
-    //    First anchor existing parent directories (such as `.git`, `.vscode`, `.claude`)
-    //    by bind-mounting them onto themselves (read-write) so the agent CANNOT bypass
-    //    `.git/config` protection by renaming `.git` -> `.git.old` (`EBUSY` on mountpoints),
-    //    while normal `git` writes to `.git/index`, `.git/HEAD`, and `.git/objects` keep working.
+    // 6. Protect existing sensitive workspace files (`deny_write`, nested `.git` repos,
+    //    and submodule `.git/modules/**/config|hooks`, SPEC S11):
+    //    First anchor existing parent directories (such as `.git`, `.vscode`, `.claude`,
+    //    and parents of nested `.git` repos) by bind-mounting them onto themselves
+    //    (read-write) so the agent CANNOT bypass `.git/config` protection by renaming
+    //    `.git` -> `.git.old` (`EBUSY` on mountpoints), while normal `git` writes to
+    //    `.git/index`, `.git/HEAD`, and `.git/objects` keep working.
     //    Then bind-mount existing `deny_write` leaves read-only (or mask `airlock.yaml`).
-    //    Non-existent `deny_write` paths are enforced via post-run quarantine + exit code 194.
+    //    Non-existent `deny_write` paths and newly created nested `.git` repos are
+    //    enforced via symlink-safe post-run quarantine + exit code 194 in `airlock-cli`.
     let mut anchor_dirs: BTreeSet<PathBuf> = BTreeSet::new();
-    let dot_git = spec.workspace_dir.join(".git");
-    if let Ok(meta) = fs::symlink_metadata(&dot_git) {
-        if meta.is_dir() {
-            anchor_dirs.insert(dot_git);
-        } else if meta.is_file()
-            && let Err(e) = make_path_readonly_bind(&dot_git)
-        {
-            // Git worktree `.git` pointer file (`gitdir: ...`) must be read-only & un-renamable.
-            fail_or_degrade(
-                spec.allow_degraded_sandbox,
-                &format!("protect gitdir file '{}'", dot_git.display()),
-                e,
-            )?;
-        }
-    }
+    let mut ro_bind_targets: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut mask_leaf_targets: BTreeSet<PathBuf> = BTreeSet::new();
+
+    collect_existing_git_protections(&spec.workspace_dir, &mut anchor_dirs, &mut ro_bind_targets);
+
     for entry in &spec.filesystem.deny_write {
         let target = resolve_sandbox_path(entry, &spec.workspace_dir, home.as_deref());
         let mut cursor = target.parent();
@@ -545,12 +538,23 @@ fn setup_mount_namespace(spec: &SandboxSpec) -> Result<(), LinuxSandboxError> {
             if parent == spec.workspace_dir || !parent.starts_with(&spec.workspace_dir) {
                 break;
             }
-            if parent.is_dir() {
+            if let Ok(m) = fs::symlink_metadata(parent)
+                && m.is_dir()
+                && !m.file_type().is_symlink()
+            {
                 anchor_dirs.insert(parent.to_path_buf());
             }
             cursor = parent.parent();
         }
+        if target.exists() {
+            if entry == "airlock.yaml" {
+                mask_leaf_targets.insert(target);
+            } else {
+                ro_bind_targets.insert(target);
+            }
+        }
     }
+
     for dir in anchor_dirs {
         if let Err(e) = anchor_dir_against_rename(&dir) {
             fail_or_degrade(
@@ -561,17 +565,18 @@ fn setup_mount_namespace(spec: &SandboxSpec) -> Result<(), LinuxSandboxError> {
         }
     }
 
-    for entry in &spec.filesystem.deny_write {
-        let target = resolve_sandbox_path(entry, &spec.workspace_dir, home.as_deref());
-        if !target.exists() {
-            continue;
+    for target in mask_leaf_targets {
+        if let Err(e) = mask_path(&target, &empty_mask_dir) {
+            fail_or_degrade(
+                spec.allow_degraded_sandbox,
+                &format!("mask deny_write path '{}'", target.display()),
+                e,
+            )?;
         }
-        let res = if entry == "airlock.yaml" {
-            mask_path(&target, &empty_mask_dir)
-        } else {
-            make_path_readonly_bind(&target)
-        };
-        if let Err(e) = res {
+    }
+
+    for target in ro_bind_targets {
+        if let Err(e) = make_path_readonly_bind(&target) {
             fail_or_degrade(
                 spec.allow_degraded_sandbox,
                 &format!("protect deny_write path '{}'", target.display()),
@@ -581,6 +586,127 @@ fn setup_mount_namespace(spec: &SandboxSpec) -> Result<(), LinuxSandboxError> {
     }
 
     Ok(())
+}
+
+/// Walks `workspace_dir` without following symlinks to discover pre-existing top-level `.git`,
+/// nested `.git` repos/worktree pointer files, and `.git/modules/**/config|hooks` so they are
+/// anchored against rename and read-only bind-mounted before launching the sandboxed child.
+fn collect_existing_git_protections(
+    workspace_dir: &Path,
+    anchor_dirs: &mut BTreeSet<PathBuf>,
+    ro_bind_targets: &mut BTreeSet<PathBuf>,
+) {
+    const MAX_ENTRIES: usize = 100_000;
+    let mut visited = 0usize;
+    let mut stack = vec![workspace_dir.to_path_buf()];
+
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            visited += 1;
+            if visited > MAX_ENTRIES {
+                return;
+            }
+            let name = entry.file_name();
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            let path = entry.path();
+
+            if name == ".git" {
+                // Anchor every ancestor directory between `workspace_dir` and this `.git`
+                // so a nested repo cannot be bypassed by renaming its parent directory either.
+                let mut cursor = path.parent();
+                while let Some(parent) = cursor {
+                    if parent == workspace_dir || !parent.starts_with(workspace_dir) {
+                        break;
+                    }
+                    anchor_dirs.insert(parent.to_path_buf());
+                    cursor = parent.parent();
+                }
+
+                if ft.is_dir() && !ft.is_symlink() {
+                    anchor_dirs.insert(path.clone());
+                    for leaf in ["config", "hooks"] {
+                        let p = path.join(leaf);
+                        if fs::symlink_metadata(&p).is_ok() {
+                            ro_bind_targets.insert(p);
+                        }
+                    }
+                    let modules_dir = path.join("modules");
+                    if let Ok(m) = fs::symlink_metadata(&modules_dir)
+                        && m.is_dir()
+                        && !m.file_type().is_symlink()
+                    {
+                        collect_git_modules_protections(
+                            workspace_dir,
+                            &modules_dir,
+                            anchor_dirs,
+                            ro_bind_targets,
+                            &mut visited,
+                            MAX_ENTRIES,
+                        );
+                    }
+                } else if ft.is_file() && !ft.is_symlink() {
+                    // Git worktree or submodule `.git` pointer file (`gitdir: ...`).
+                    ro_bind_targets.insert(path);
+                }
+                continue;
+            }
+
+            if ft.is_dir() && !ft.is_symlink() {
+                stack.push(path);
+            }
+        }
+    }
+}
+
+fn collect_git_modules_protections(
+    workspace_dir: &Path,
+    modules_dir: &Path,
+    anchor_dirs: &mut BTreeSet<PathBuf>,
+    ro_bind_targets: &mut BTreeSet<PathBuf>,
+    visited: &mut usize,
+    max_entries: usize,
+) {
+    anchor_dirs.insert(modules_dir.to_path_buf());
+    let mut stack = vec![modules_dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            *visited += 1;
+            if *visited > max_entries {
+                return;
+            }
+            let name = entry.file_name();
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            let path = entry.path();
+            if (name == "config" || name == "hooks") && !ft.is_symlink() {
+                let mut cursor = path.parent();
+                while let Some(parent) = cursor {
+                    if parent == workspace_dir || !parent.starts_with(workspace_dir) {
+                        break;
+                    }
+                    anchor_dirs.insert(parent.to_path_buf());
+                    cursor = parent.parent();
+                }
+                ro_bind_targets.insert(path);
+                continue;
+            }
+            if name == "objects" || name == "logs" || name == "refs" {
+                continue;
+            }
+            if ft.is_dir() && !ft.is_symlink() {
+                stack.push(path);
+            }
+        }
+    }
 }
 
 /// Bind-mounts a workspace subdirectory (such as `.git`) onto itself (read-write) so it becomes
@@ -1003,6 +1129,9 @@ fn apply_seccomp(spec: &SandboxSpec) -> Result<(), LinuxSandboxError> {
             libc::SYS_pivot_root,
             libc::SYS_unshare,
             libc::SYS_setns,
+            libc::SYS_io_uring_setup,
+            libc::SYS_io_uring_enter,
+            libc::SYS_io_uring_register,
         ],
     );
 
@@ -1023,6 +1152,9 @@ fn apply_seccomp(spec: &SandboxSpec) -> Result<(), LinuxSandboxError> {
             libc::SYS_pivot_root,
             libc::SYS_unshare,
             libc::SYS_setns,
+            libc::SYS_io_uring_setup,
+            libc::SYS_io_uring_enter,
+            libc::SYS_io_uring_register,
         ],
     );
 

@@ -96,6 +96,18 @@ pub fn generate_seatbelt_profile(
         ));
     }
 
+    // Block creating or modifying nested `.git` repositories and submodule `config`/`hooks`
+    // anywhere inside the workspace (prevents nested-repo `fsmonitor` / hook persistence).
+    let ws_ere = escape_regex_ere(&spec.workspace_dir.to_string_lossy());
+    sb.push_str(&format!(
+        "(deny file-write* (regex #\"^{}/.+/\\.git(/.*)?$\"))\n",
+        escape_sb(&ws_ere)
+    ));
+    sb.push_str(&format!(
+        "(deny file-write* (regex #\"^{}/\\.git/modules/.+/(config|hooks(/.*)?)$\"))\n",
+        escape_sb(&ws_ere)
+    ));
+
     // Explicitly re-deny protected workspace config/persistence files (Seatbelt last-match wins).
     // Unlike Linux read-only bind mounts, Seatbelt blocks creating non-existent `deny_write` files
     // (such as `.envrc` or `.mcp.json`) at the kernel level too.
@@ -149,6 +161,22 @@ fn resolve_against_workspace(
 
 fn escape_sb(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+/// Escapes POSIX Extended Regular Expression metacharacters so workspace paths containing
+/// `.` or `+` (common in macOS `/private/var/folders/...`) match literally in Seatbelt `(regex #"... ")`.
+fn escape_regex_ere(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if matches!(
+            ch,
+            '\\' | '.' | '^' | '$' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|'
+        ) {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
 }
 
 #[cfg(test)]

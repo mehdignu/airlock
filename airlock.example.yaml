@@ -34,6 +34,7 @@ filesystem:
   deny_write:
     - ".git/config"
     - ".git/hooks"
+    - ".gitmodules"
     - "airlock.yaml"
     - ".envrc"
     - ".mcp.json"
@@ -61,10 +62,20 @@ rules:
   private_sources:
     - host: "staging-api.internal"
       allow_private_ip: true
+    # Scoped to a specific org/repo and tainted as BOTH (GitHub issues/PRs contain untrusted user input).
     - host: "api.github.com"
       path_prefix: "/repos/my-org/"
+      methods: ["GET", "HEAD"]
+      taints_as: BOTH
     - host: "github.com"
       path_prefix: "/my-org/"
+      methods: ["GET", "HEAD"]
+      taints_as: BOTH
+    - host: "github.com"
+      path_prefix: "/my-org/"
+      path_suffix: "/git-upload-pack"
+      methods: ["POST"]
+      taints_as: BOTH
 
   package_registries:
     - host: "crates.io"
@@ -108,7 +119,14 @@ rules:
         methods: ["POST", "GET"]
       - host: "api.github.com"
         path_prefix: "/repos/my-org/"
-        methods: ["GET"]
+        methods: ["GET", "HEAD"]
+      - host: "github.com"
+        path_prefix: "/my-org/"
+        methods: ["GET", "HEAD"]
+      - host: "github.com"
+        path_prefix: "/my-org/"
+        path_suffix: "/git-upload-pack"
+        methods: ["POST"]
       - host: "crates.io"
         methods: ["GET", "HEAD"]
       - host: "index.crates.io"
