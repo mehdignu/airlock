@@ -46,11 +46,11 @@ a single prompt injection can silently steal keys or exfiltrate source code. Tra
 
 | Capability | What It Does |
 | :--- | :--- |
-| **Ghost Credentials & Clean Env** | Uses an **allowlist-by-default** child environment (blocking unlisted host API keys/tokens automatically), injects fake OS-CSPRNG tokens (`al_ghost_…`) into the agent, and swaps them for real secrets in flight *only* on approved hosts (including HTTP Basic Auth for `git`). Real secrets are never on disk or in child env, reflected secrets are scrubbed from responses, and sending a ghost token to an unapproved host triggers an instant kill (`exit 190`). |
-| **Dynamic Taint Lockdown** | Symmetric 4-state taint lattice (`CLEAN`, `PRIVATE_ONLY`, `UNTRUSTED_ONLY`, `LOCKED_DOWN`). Once private data and untrusted input mix, Airlock locks outbound traffic to an explicit allowlist and immediately revokes existing non-allowlisted connections/WebSockets. |
-| **Fail-Closed OS Containment** | **Linux:** Unprivileged `CLONE_NEWUSER \| CLONE_NEWNET \| CLONE_NEWPID \| CLONE_NEWNS \| CLONE_NEWIPC`, inherited `SCM_RIGHTS` proxy bridge, fresh private `/tmp`, `/dev/shm`, `/var/tmp`, and `/proc` mounts, `.git`/submodule/nested-repo mount-anchoring (blocks `.git` rename bypasses), isolated writable agent state (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `XDG_*`, optionally persistent per project via `--agent-state-dir`), `/run/user/<uid>` & saved-login masking (`~/.ssh`, `~/.aws`, `~/.claude/.credentials.json`, `~/.codex/auth.json`, `~/.npmrc`, `~/.git-credentials`, `~/.docker/config.json`, etc.), fail-closed **Landlock LSM** (ABI v3+ hard-required, ABI v6 opportunistic with explicit partial-enforcement warning), symlink-safe permission-resilient non-destructive post-run quarantine (`exit 194`, including on `SIGHUP`), and **seccomp-bpf** blocking `TIOCSTI`/`TIOCLINUX` tty injection, `io_uring`, and new `AF_UNIX` sockets.<br>**macOS:** `sandbox-exec` Seatbelt profile locking egress to `localhost:<exact_proxy_port>` and blocking `mDNSResponder`, LaunchServices, AppleEvents, Pasteboard, `.git` renames, nested `.git` creation, saved home logins, and kernel-level `deny_write` file creation. |
-| **Built for AI Agents** | Zero-buffer SSE/WebSocket streaming, separate LLM vs. external egress budgets, `silent_deny` for noisy background telemetry, fail-closed remote **MCP JSON-RPC** inspection (batches, duplicate keys, gzip bodies, per-tool tainting), structured JSON `403` error guidance (stops retry loops), consecutive-deny circuit breaker (`exit 192`), `--audit` discovery mode, and `--json` logs. |
-| **Hardened L7 Proxy** | Mandatory TLS inside `CONNECT` (`CONNECT == SNI == Host`), resolve-once anti-SSRF IP validation blocking cloud metadata (`169.254.169.254`, `::ffff:169.254.169.254`, `fd00:ec2::254`), strict path canonicalization (`..`, `%2e`, `%2f` rejected), foreign API key rejection on trusted LLM hosts, and bounded timeouts everywhere. |
+| **Ghost Credentials & Clean Env** | Uses an **allowlist-by-default** child environment (blocking unlisted host API keys/tokens automatically), injects fake OS-CSPRNG tokens (`al_ghost_…`) into the agent, and swaps them for real secrets in flight **strictly over HTTPS (TLS)** on approved hosts (including HTTP Basic Auth for `git`). Real secrets are never on disk, in child env, or swapped over plain HTTP; reflected secrets are scrubbed from responses, and sending a ghost token to an unapproved host triggers an instant kill (`exit 190`). |
+| **Dynamic Taint Lockdown** | Symmetric 4-state taint lattice (`CLEAN`, `PRIVATE_ONLY`, `UNTRUSTED_ONLY`, `LOCKED_DOWN`) defaulting to **`PRIVATE_ONLY`** (fail-closed for local repos). Once private data and untrusted input mix, Airlock locks outbound traffic to an explicit allowlist and immediately revokes existing non-allowlisted connections/WebSockets. |
+| **Fail-Closed OS Containment** | Refuses to run from `$HOME` or system roots (`exit 126`).<br>**Linux (`>= 6.2`):** Unprivileged `CLONE_NEWUSER \| CLONE_NEWNET \| CLONE_NEWPID \| CLONE_NEWNS \| CLONE_NEWIPC`, inherited `SCM_RIGHTS` proxy bridge, fresh private `/tmp`, `/dev/shm`, `/var/tmp`, and `/proc` mounts, `.git`/submodule/nested-repo mount-anchoring (blocks `.git` rename bypasses), full `.claude/` (including `settings.local.json`), `.vscode/`, and active `--policy` file protection regardless of filename, isolated writable agent state (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `XDG_*`, optionally persistent per project via `--agent-state-dir`), `/run/user/<uid>` & saved-login masking (`~/.ssh`, `~/.aws`, `~/.claude/.credentials.json`, `~/.codex/auth.json`, `~/.npmrc`, `~/.git-credentials`, `~/.docker/config.json`, etc.), fail-closed **Landlock LSM** (ABI v3+ hard-required, ABI v6 opportunistic with explicit partial-enforcement warning), symlink-safe permission-resilient non-destructive post-run quarantine (`exit 194`, including on `SIGHUP`, while allowing clean fresh top-level `git init`), and **seccomp-bpf** blocking `TIOCSTI`/`TIOCLINUX` tty injection, `io_uring`, and new `AF_UNIX` sockets.<br>**macOS (Experimental):** `(deny default)` `sandbox-exec` Seatbelt allowlist locking egress to `localhost:<exact_proxy_port>` and blocking Keychain (`SecurityServer`), `launchd`, `mDNSResponder`, LaunchServices, AppleEvents, Pasteboard, `.git` renames, nested `.git` creation, `.claude/`, saved logins, and kernel-level `deny_write` file creation. |
+| **Built for AI Agents** | Zero-buffer SSE/WebSocket streaming with active `stream_idle` timeouts, `max_requests: 2000` default budget with separate LLM vs. external egress caps, `silent_deny` for noisy background telemetry, **fail-closed** remote **MCP JSON-RPC** allowlist (`allow_tools: []` denies all tools; unlisted tools default to `UNTRUSTED`; inspects batches, duplicate keys, gzip bodies), structured JSON `403` error guidance (stops retry loops), consecutive-deny circuit breaker (`exit 192`), `--audit` mode (tracking taint/budgets without killing), and `--json` logs. |
+| **Hardened L7 Proxy** | Plain HTTP denied by default (`allow_http: true` opt-in still forbids secrets), mandatory TLS inside `CONNECT` (`CONNECT == SNI == Host`), plain-HTTP `URI host == Host` + canonicalized upstream `Host` (no duplicate `Host`), resolve-once anti-SSRF IP validation blocking cloud metadata (`169.254.169.254`, `::ffff:169.254.169.254`, `fd00:ec2::254`), strict path canonicalization (`..`, `%2e`, `%2f` rejected), foreign API key rejection on trusted LLM hosts, and bounded timeouts everywhere. |
 
 ---
 
@@ -58,7 +58,9 @@ a single prompt injection can silently steal keys or exfiltrate source code. Tra
 
 ### 1. Build from Source
 
-Requires Rust `1.85+` (Edition 2024). On Linux, kernel `>= 5.13` with unprivileged user namespaces is recommended.
+Requires Rust `1.85+` (Edition 2024).
+- **Linux:** Kernel `>= 6.2` (Landlock ABI v3+) with unprivileged user namespaces enabled. Older `5.13–6.1` kernels require `--allow-degraded-sandbox`.
+- **macOS (Experimental):** Uses a `(deny default)` `sandbox-exec` Seatbelt profile; treated as experimental pending independent external audit.
 
 ```bash
 git clone https://github.com/mehdignu/airlock.git
@@ -70,11 +72,15 @@ The single static binary is written to `./target/release/airlock`.
 
 ### 2. Generate a Starter Policy
 
+Run inside a dedicated project directory (Airlock refuses to run directly from `$HOME` or system roots):
+
 ```bash
 ./target/release/airlock init --preset claude-code -o airlock.yaml
 ```
 
 Available presets: `claude-code`, `codex`, `opencode`. See [airlock.example.yaml](./airlock.example.yaml) and [docs/POLICY_REFERENCE.md](./docs/POLICY_REFERENCE.md) for all options.
+
+> **Note (`claude-code` preset):** The starter preset injects `ANTHROPIC_API_KEY` from `REAL_ANTHROPIC_API_KEY` (API-key authentication), rather than interactive Claude.ai browser OAuth login.
 
 ### 3. Discover Traffic in Audit Mode (Optional)
 
@@ -85,7 +91,7 @@ export REAL_GITHUB_TOKEN="ghp_..."
 ./target/release/airlock run --policy ./airlock.yaml --audit -- claude
 ```
 
-`--audit` logs every host and would-be policy/taint denial (`AUDIT_WOULD_DENY`) while keeping hard Ghost Token leak protection and anti-SSRF enforcement active.
+`--audit` advances session taint (`LOCKED_DOWN`) and request/egress budgets without killing so `AUDIT_WOULD_DENY` accurately previews what enforcement would block, while keeping Ghost Token leaks, plain-HTTP secret transmission, identity mismatches, and anti-SSRF hard-blocked.
 
 ### 4. Enforce Zero-Trust Mode
 
@@ -144,7 +150,7 @@ cargo mutants -p airlock-core --file crates/airlock-core/src/taint.rs \
 
 ## Documentation
 
-- [SPEC.md](./SPEC.md) — Formal Safety Invariants (`S1–S12`), Liveness Properties (`L1–L4`), Exit Codes, and `403` Schema.
+- [SPEC.md](./SPEC.md) — Security Invariants (`S1–S11`), Liveness Properties (`L1–L3`), Exit Codes, and `403` Schema.
 - [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) — Deep dive into the sandbox, `SCM_RIGHTS` bridge, MITM proxy, taint lattice, and MCP inspection.
 - [docs/POLICY_REFERENCE.md](./docs/POLICY_REFERENCE.md) — Complete `airlock.yaml` schema, presets, and CLI reference.
 - [SECURITY.md](./SECURITY.md) — Threat model, security boundaries, and vulnerability reporting.

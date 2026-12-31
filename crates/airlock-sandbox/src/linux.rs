@@ -540,6 +540,28 @@ fn setup_mount_namespace(spec: &SandboxSpec) -> Result<(), LinuxSandboxError> {
         );
     }
 
+    // Mask & protect the active `--policy` file if it resides inside the workspace,
+    // regardless of what filename the user chose (e.g. `--policy ./dev-policy.yaml`).
+    if let Some(policy_path) = &spec.active_policy_path
+        && policy_path.starts_with(&spec.workspace_dir)
+        && policy_path.exists()
+    {
+        let mut cursor = policy_path.parent();
+        while let Some(parent) = cursor {
+            if parent == spec.workspace_dir || !parent.starts_with(&spec.workspace_dir) {
+                break;
+            }
+            if let Ok(m) = fs::symlink_metadata(parent)
+                && m.is_dir()
+                && !m.file_type().is_symlink()
+            {
+                anchor_dirs.insert(parent.to_path_buf());
+            }
+            cursor = parent.parent();
+        }
+        mask_leaf_targets.insert(policy_path.clone());
+    }
+
     for entry in &spec.filesystem.deny_write {
         let target = resolve_sandbox_path(entry, &spec.workspace_dir, home.as_deref());
         let mut cursor = target.parent();

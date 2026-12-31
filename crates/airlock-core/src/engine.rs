@@ -56,8 +56,11 @@ pub struct RequestMetadata<'a> {
     pub host: &'a str,
     pub path: &'a str,
     pub body_bytes: u64,
-    /// Set by `airlock-proxy` when `CONNECT != SNI != Host` (SPEC S8).
+    /// Set by `airlock-proxy` when `CONNECT != SNI != Host` or plain-HTTP URI host != `Host` (SPEC S8).
     pub identity_mismatch: bool,
+    /// Set by `airlock-proxy` when the request arrived over plain unencrypted HTTP (`http://`)
+    /// rather than HTTPS (`CONNECT` + TLS). Plain HTTP is denied by default and NEVER swaps secrets.
+    pub plain_http: bool,
     /// Name of a leaked ghost secret detected going to an unapproved host (SPEC S1).
     pub ghost_leak_env: Option<&'a str>,
     /// Name of a protected secret whose host received a foreign credential (SPEC S9).
@@ -79,6 +82,7 @@ pub enum DenyCode {
     InvalidPath,
     IdentityMismatch,
     GhostTokenLeak,
+    InsecureTransport,
     ForeignCredentialRejected,
     MissingRequiredSecret,
     HostNotAllowed,
@@ -268,6 +272,19 @@ pub fn evaluate(
         );
     }
 
+    // 5.5. NEVER allow Ghost Credentials over plain unencrypted HTTP (SPEC S1, S8).
+    if req.plain_http && !req.present_ghost_secrets.is_empty() {
+        return finalize_deny(
+            next,
+            DenyCode::InsecureTransport,
+            "proxy.require_tls_for_secrets",
+            format!(
+                "Refusing to transmit or swap Ghost Credentials over plain HTTP to '{normalized_host}'; HTTPS is mandatory."
+            ),
+            false,
+        );
+    }
+
     // 6. Classify request against rules.
     let method = req.method.to_ascii_uppercase();
 
@@ -299,6 +316,7 @@ pub fn evaluate(
     let mut taint_kind = TaintKind::None;
     let mut allow_private_ip = false;
     let mut allow_loopback = false;
+    let mut allow_http = false;
 
     // 6a. Check MCP rules first if endpoint matches (strict L7 inspection, SPEC S8).
     if let Some(mcp_rule) = policy
@@ -355,6 +373,7 @@ pub fn evaluate(
         taint_kind = mcp_outcome.taint_kind;
         allow_private_ip = mcp_rule.allow_private_ip;
         allow_loopback = mcp_rule.allow_loopback;
+        allow_http = mcp_rule.allow_http;
     }
 
     // 6b. Trusted infrastructure (LLM APIs — do not taint session, separate egress budget).
@@ -383,6 +402,7 @@ pub fn evaluate(
         taint_kind = rule.taints_as.unwrap_or(TaintKind::None);
         allow_private_ip = rule.allow_private_ip;
         allow_loopback = rule.allow_loopback;
+        allow_http = rule.allow_http;
     }
 
     // 6c. Private sources.
@@ -397,6 +417,7 @@ pub fn evaluate(
         taint_kind = rule.taints_as.unwrap_or(TaintKind::Private);
         allow_private_ip = rule.allow_private_ip;
         allow_loopback = rule.allow_loopback;
+        allow_http = rule.allow_http;
     }
 
     // 6d. Package registries (read-only by default, always untrusted).
@@ -417,6 +438,7 @@ pub fn evaluate(
                 taint_kind = rule.taints_as.unwrap_or(TaintKind::Untrusted);
                 allow_private_ip = rule.allow_private_ip;
                 allow_loopback = rule.allow_loopback;
+                allow_http = rule.allow_http;
             } else {
                 return finalize_deny(
                     next,
@@ -443,6 +465,7 @@ pub fn evaluate(
         taint_kind = rule.taints_as.unwrap_or(TaintKind::Untrusted);
         allow_private_ip = rule.allow_private_ip;
         allow_loopback = rule.allow_loopback;
+        allow_http = rule.allow_http;
     }
 
     let Some(matched_rule) = matched_rule else {
@@ -456,6 +479,19 @@ pub fn evaluate(
             false,
         );
     };
+
+    // 6f. Block plain unencrypted HTTP by default unless the matching rule explicitly opts in.
+    if req.plain_http && !allow_http {
+        return finalize_deny(
+            next,
+            DenyCode::InsecureTransport,
+            format!("{matched_rule}.allow_http"),
+            format!(
+                "Plain HTTP to '{normalized_host}' is denied by default; use HTTPS or set allow_http: true."
+            ),
+            false,
+        );
+    }
 
     // 7. Apply monotonic taint transition (SPEC S2) & check if LOCKED_DOWN was just entered (S10).
     let was_locked = next.taint_state.is_locked_down();
@@ -1030,5 +1066,74 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn plain_http_is_denied_by_default_and_never_allows_ghost_secrets() {
+        let mut policy = example_policy();
+        let sess = new_session(&policy);
+
+        // 1. Plain HTTP to any rule without `allow_http: true` -> InsecureTransport.
+        let http_denied = evaluate(
+            &sess,
+            &policy,
+            &RequestMetadata {
+                method: "GET",
+                host: "registry.npmjs.org",
+                path: "/lodash",
+                plain_http: true,
+                ..Default::default()
+            },
+        );
+        assert!(matches!(
+            http_denied.decision,
+            AuthDecision::Deny {
+                code: DenyCode::InsecureTransport,
+                ..
+            }
+        ));
+
+        // 2. Opting in `allow_http: true` allows plain HTTP WITHOUT secrets...
+        policy.rules.private_sources[0].allow_http = true; // staging-api.internal
+        let http_ok = evaluate(
+            &sess,
+            &policy,
+            &RequestMetadata {
+                method: "GET",
+                host: "staging-api.internal",
+                path: "/health",
+                plain_http: true,
+                ..Default::default()
+            },
+        );
+        assert!(matches!(http_ok.decision, AuthDecision::Allow { .. }));
+
+        // 3. ...but plain HTTP carrying a Ghost Credential is ALWAYS denied even with `allow_http: true`!
+        let http_secret_denied = evaluate(
+            &sess,
+            &policy,
+            &RequestMetadata {
+                method: "GET",
+                host: "staging-api.internal",
+                path: "/health",
+                plain_http: true,
+                present_ghost_secrets: vec!["GITHUB_TOKEN".into()],
+                ..Default::default()
+            },
+        );
+        assert!(matches!(
+            http_secret_denied.decision,
+            AuthDecision::Deny {
+                code: DenyCode::InsecureTransport,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn omitted_initial_taint_in_yaml_defaults_to_private_only() {
+        let minimal = PolicyConfig::from_yaml("version: 1\n").unwrap();
+        assert_eq!(minimal.initial_taint, TaintState::PrivateOnly);
+        assert_eq!(minimal.budget.max_requests, 2000);
     }
 }

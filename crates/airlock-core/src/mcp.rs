@@ -200,10 +200,14 @@ pub fn inspect_mcp_request(
         if call.method == "resources/read" {
             private_seen = true;
         }
-        if let Some(tool) = &call.tool_name
-            && rule.taint_tools_as_untrusted.iter().any(|t| t == tool)
-        {
-            untrusted_seen = true;
+        if let Some(tool) = &call.tool_name {
+            // Fail-safe: if `taint_tools_as_untrusted` is omitted/empty, every MCP tool call
+            // defaults to `Untrusted` (so mixing with private workspace data enters LOCKED_DOWN).
+            if rule.taint_tools_as_untrusted.is_empty()
+                || rule.taint_tools_as_untrusted.iter().any(|t| t == tool)
+            {
+                untrusted_seen = true;
+            }
         }
     }
 
@@ -225,7 +229,8 @@ pub fn inspect_mcp_request(
             break;
         }
         if let Some(tool) = &call.tool_name {
-            if !rule.allow_tools.is_empty() && !rule.allow_tools.iter().any(|t| t == tool) {
+            // Strict fail-closed allowlist: an empty `allow_tools` denies ALL tools.
+            if !rule.allow_tools.iter().any(|t| t == tool) {
                 denied_reason = Some(format!(
                     "MCP tool '{tool}' is not in allow_tools for host '{}'",
                     rule.host
@@ -268,6 +273,7 @@ mod tests {
             deny_tools_on_lockdown: vec!["slack.post_message".to_string()],
             allow_private_ip: false,
             allow_loopback: false,
+            allow_http: false,
         }
     }
 
@@ -303,5 +309,37 @@ mod tests {
         let out =
             inspect_mcp_request(body, &sample_rule(), TaintState::Clean).expect("valid JSON-RPC");
         assert!(out.denied_reason.is_some());
+    }
+
+    #[test]
+    fn empty_allow_tools_fails_closed_and_omitted_taint_list_defaults_to_untrusted() {
+        let empty_rule = McpRule {
+            host: "mcp.internal.dev".to_string(),
+            ..Default::default()
+        };
+        let body =
+            br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"anything"}}"#;
+        let out = inspect_mcp_request(body, &empty_rule, TaintState::PrivateOnly).unwrap();
+        assert!(
+            out.denied_reason.is_some(),
+            "empty allow_tools MUST deny all tools (fail closed)"
+        );
+        assert_eq!(out.taint_kind, TaintKind::Untrusted);
+
+        let allowed_no_taint_list = McpRule {
+            host: "mcp.internal.dev".to_string(),
+            allow_tools: vec!["safe.read".to_string()],
+            ..Default::default()
+        };
+        let body2 =
+            br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"safe.read"}}"#;
+        let out2 =
+            inspect_mcp_request(body2, &allowed_no_taint_list, TaintState::PrivateOnly).unwrap();
+        assert!(out2.denied_reason.is_none());
+        assert_eq!(
+            out2.taint_kind,
+            TaintKind::Untrusted,
+            "omitted taint_tools_as_untrusted MUST default allowed tools to Untrusted"
+        );
     }
 }

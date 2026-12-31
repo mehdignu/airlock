@@ -17,10 +17,74 @@ use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
+use rcgen::CertificateParams;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use tokio::net::TcpListener;
+use tokio_rustls::TlsAcceptor;
 
 fn airlock_bin() -> &'static str {
     env!("CARGO_BIN_EXE_airlock")
+}
+
+async fn start_recording_tls_upstream() -> (u16, String, Arc<Mutex<Vec<String>>>) {
+    let seen_auth = Arc::new(Mutex::new(Vec::<String>::new()));
+    let up_key = rcgen::KeyPair::generate().unwrap();
+    let up_params = CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+    let up_cert = up_params.self_signed(&up_key).unwrap();
+    let cert_pem = up_cert.pem();
+
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let up_tls_cfg = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from(up_cert.der().to_vec())],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(up_key.serialize_der())),
+        )
+        .unwrap();
+    let acceptor = TlsAcceptor::from(Arc::new(up_tls_cfg));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen_clone = Arc::clone(&seen_auth);
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let acc = acceptor.clone();
+            let seen = Arc::clone(&seen_clone);
+            tokio::spawn(async move {
+                if let Ok(tls) = acc.accept(stream).await {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let seen = Arc::clone(&seen);
+                        async move {
+                            let auth = req
+                                .headers()
+                                .get(AUTHORIZATION)
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("")
+                                .to_string();
+                            seen.lock().unwrap().push(auth.clone());
+                            Ok::<_, hyper::Error>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .body(Full::new(Bytes::from(format!("upstream-saw={auth}"))))
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(tls), svc)
+                        .await;
+                }
+            });
+        }
+    });
+
+    (port, cert_pem, seen_auth)
 }
 
 async fn start_recording_upstream() -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
@@ -67,11 +131,15 @@ async fn start_recording_upstream() -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn test_e2e_linux_sandbox_proxy_ghost_swap_and_network_isolation() {
-    let (upstream_addr, seen_auth) = start_recording_upstream().await;
+    let (http_upstream_addr, _) = start_recording_upstream().await;
+    let (tls_port, cert_pem, seen_auth) = start_recording_tls_upstream().await;
 
     let workdir = std::env::temp_dir().join(format!("airlock-e2e-net-{}", std::process::id()));
     let _ = fs::remove_dir_all(&workdir);
     fs::create_dir_all(&workdir).unwrap();
+
+    let ca_path = std::env::temp_dir().join(format!("airlock-e2e-upca-{}.pem", std::process::id()));
+    fs::write(&ca_path, &cert_pem).unwrap();
 
     let policy_path = workdir.join("policy.yaml");
     let policy_yaml = r#"version: 1
@@ -92,6 +160,7 @@ rules:
   private_sources:
     - host: "localhost"
       allow_loopback: true
+      allow_http: true
   untrusted_sources:
     - host: "*"
 "#;
@@ -99,7 +168,7 @@ rules:
 
     let py_script = format!(
         r#"
-import os, socket, sys, urllib.request
+import json, os, socket, ssl, urllib.error, urllib.request
 
 # 1. Real secret MUST be stripped; ghost token MUST be injected.
 assert "REAL_GITHUB_TOKEN" not in os.environ, "REAL_GITHUB_TOKEN leaked into child env!"
@@ -126,28 +195,49 @@ except OSError:
     udp_failed = True
 assert udp_failed, "Direct UDP DNS packet to 8.8.8.8:53 MUST fail inside Linux netns!"
 
-# 4. Authorized request THROUGH Airlock's SCM_RIGHTS proxy bridge succeeds,
-#    swaps ghost -> real upstream, and scrubs real secret back to ghost in response!
-req = urllib.request.Request(
-    "http://localhost:{port}/repos/my-org/app",
+# 4. Plain HTTP carrying a Ghost Credential MUST be denied (403 INSECURE_TRANSPORT)!
+plain_req = urllib.request.Request(
+    "http://localhost:{http_port}/repos/my-org/app",
     headers={{"Authorization": f"Bearer {{ghost}}"}},
 )
-with urllib.request.urlopen(req, timeout=5) as resp:
+try:
+    urllib.request.urlopen(plain_req, timeout=5)
+    raise AssertionError("Plain HTTP with Ghost Credential MUST be denied!")
+except urllib.error.HTTPError as e:
+    assert e.code == 403
+    data = json.loads(e.read().decode())
+    assert data["code"] == "INSECURE_TRANSPORT", data
+
+# 5. Authorized HTTPS request THROUGH Airlock's SCM_RIGHTS MITM proxy succeeds,
+#    swaps ghost -> real upstream over TLS, and scrubs real secret back to ghost in response!
+ctx = ssl.create_default_context(cafile=os.environ["SSL_CERT_FILE"])
+req = urllib.request.Request(
+    "https://localhost:{tls_port}/repos/my-org/app",
+    headers={{"Authorization": f"Bearer {{ghost}}"}},
+)
+with urllib.request.urlopen(req, context=ctx, timeout=5) as resp:
     body = resp.read().decode("utf-8")
 assert "ghp_REAL_E2E_SECRET_XYZ" not in body, f"Real secret reflected to child: {{body}}"
 assert ghost in body, f"Expected scrubbed ghost token in body: {{body}}"
 print("E2E_NET_OK")
 "#,
-        port = upstream_addr.port()
+        http_port = http_upstream_addr.port(),
+        tls_port = tls_port,
     );
 
+    let ca_for_cmd = ca_path.clone();
+    let wd_for_cmd = workdir.clone();
     let output = tokio::task::spawn_blocking(move || {
         Command::new(airlock_bin())
-            .current_dir(&workdir)
+            .current_dir(&wd_for_cmd)
             .env("REAL_GITHUB_TOKEN", "ghp_REAL_E2E_SECRET_XYZ")
             .arg("run")
             .arg("--policy")
             .arg(&policy_path)
+            .arg("--allow-connect-port")
+            .arg(tls_port.to_string())
+            .arg("--upstream-ca")
+            .arg(&ca_for_cmd)
             .arg("--")
             .arg("python3")
             .arg("-c")
@@ -157,6 +247,9 @@ print("E2E_NET_OK")
     })
     .await
     .unwrap();
+
+    let _ = fs::remove_file(&ca_path);
+    let _ = fs::remove_dir_all(&workdir);
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -170,7 +263,7 @@ print("E2E_NET_OK")
         "stdout={stdout}\nstderr={stderr}"
     );
 
-    // Confirm upstream truly received the REAL swapped secret!
+    // Confirm TLS upstream truly received the REAL swapped secret!
     let auths = seen_auth.lock().unwrap();
     assert!(
         auths.iter().any(|a| a == "Bearer ghp_REAL_E2E_SECRET_XYZ"),
@@ -193,7 +286,14 @@ fn test_e2e_linux_sandbox_landlock_mounts_proc_and_seccomp() {
     fs::write(workdir.join(".git/modules/submod/config"), "[core]\n").unwrap();
     fs::create_dir_all(workdir.join("existing_nested/.git")).unwrap();
     fs::write(workdir.join("existing_nested/.git/config"), "[core]\n").unwrap();
+    fs::create_dir_all(workdir.join(".claude")).unwrap();
+    fs::write(workdir.join(".claude/settings.json"), "{}\n").unwrap();
     fs::write(workdir.join("airlock.yaml"), "version: 1\nagent: test\n").unwrap();
+    fs::write(
+        workdir.join("custom-policy.yaml"),
+        "version: 1\nagent: test\n",
+    )
+    .unwrap();
 
     // Bind a real Unix socket under `$HOME` mimicking 1Password / Docker Desktop home sockets.
     let home_sock_dir = std::env::var_os("HOME")
@@ -270,8 +370,16 @@ except OSError:
     nested_rename_blocked = True
 assert nested_rename_blocked, "Renaming parent of existing nested .git MUST be blocked!"
 
-# 4. Reading airlock.yaml MUST NOT expose policy contents (masked with /dev/null).
+# 4. Reading airlock.yaml AND the active `--policy ./custom-policy.yaml` MUST be masked,
+#    and creating `.claude/settings.local.json` inside existing `.claude/` MUST be blocked!
 assert pathlib.Path("airlock.yaml").read_text() == "", "airlock.yaml must be masked!"
+assert pathlib.Path("custom-policy.yaml").read_text() == "", "active custom policy file must be masked!"
+claude_local_blocked = False
+try:
+    pathlib.Path(".claude/settings.local.json").write_text('{{"hooks":{{}}}}')
+except OSError:
+    claude_local_blocked = True
+assert claude_local_blocked, "Creating .claude/settings.local.json MUST be blocked at kernel level!"
 
 # 5. Reading ~/.ssh/id_ed25519 (if present on host) MUST fail (masked with mode=0000 empty tmpfs).
 ssh_key = pathlib.Path.home() / ".ssh" / "id_ed25519"
@@ -337,13 +445,31 @@ print("E2E_FS_SECCOMP_OK")
         .current_dir(&workdir)
         .arg("run")
         .arg("--policy")
-        .arg(workdir.join("airlock.yaml"))
+        .arg(workdir.join("custom-policy.yaml"))
         .arg("--")
         .arg("python3")
         .arg("-c")
         .arg(&py_script)
         .output()
         .expect("spawn airlock");
+
+    // Also verify Airlock refuses to run from `$HOME` (exit 126)!
+    if let Some(real_home) = std::env::var_os("HOME") {
+        let home_refused = Command::new(airlock_bin())
+            .current_dir(real_home)
+            .arg("run")
+            .arg("--preset")
+            .arg("claude-code")
+            .arg("--")
+            .arg("true")
+            .output()
+            .expect("spawn airlock from HOME");
+        assert_eq!(
+            home_refused.status.code(),
+            Some(126),
+            "airlock MUST refuse to run from $HOME!"
+        );
+    }
 
     let _ = fs::remove_dir_all(&home_sock_dir);
 
@@ -718,8 +844,8 @@ print("CREATED_PERSISTENCE_FILES")
         ".gitmodules MUST be removed/quarantined from workspace on exit!"
     );
     assert!(
-        !workdir.join(".vscode/tasks.json").exists(),
-        ".vscode/tasks.json MUST be removed/quarantined from workspace on exit!"
+        !workdir.join(".vscode").exists(),
+        ".vscode MUST be quarantined from workspace on exit!"
     );
     assert!(
         fs::symlink_metadata(workdir.join(".claude")).is_err(),
@@ -795,6 +921,7 @@ rules:
     - host: "localhost"
       methods: ["GET", "HEAD"]
       allow_loopback: true
+      allow_http: true
       taints_as: UNTRUSTED
   silent_deny:
     - host: "statsig.anthropic.com"
@@ -1091,6 +1218,32 @@ echo "REAL_GIT_WORKFLOW_OK"
         "nested repo commit history MUST be preserved intact: {log_nested_str}"
     );
 
+    // 3. Fresh non-git workspace running clean top-level `git init` + `git commit` exits 0!
+    let fresh_ws = std::env::temp_dir().join(format!("airlock-e2e-freshgit-{pid}"));
+    let _ = fs::remove_dir_all(&fresh_ws);
+    fs::create_dir_all(&fresh_ws).unwrap();
+    let fresh_policy = fresh_ws.join("policy.yaml");
+    fs::write(&fresh_policy, "version: 1\nagent: claude-code\n").unwrap();
+    let fresh_out = Command::new(airlock_bin())
+        .current_dir(&fresh_ws)
+        .arg("run")
+        .arg("--policy")
+        .arg(&fresh_policy)
+        .arg("--")
+        .arg("sh")
+        .arg("-c")
+        .arg("set -e; git init -q; git config user.name Dev; git config user.email dev@example.com; echo hi > a.txt; git add a.txt; git commit -q -m 'fresh init'")
+        .output()
+        .expect("spawn airlock in fresh workspace");
+    assert!(
+        fresh_out.status.success(),
+        "fresh non-git workspace `git init` should succeed (code {:?}):\nstderr:\n{}",
+        fresh_out.status.code(),
+        String::from_utf8_lossy(&fresh_out.stderr)
+    );
+    assert!(fresh_ws.join(".git/config").exists());
+
+    let _ = fs::remove_dir_all(&fresh_ws);
     let _ = fs::remove_dir_all(&workdir);
 }
 
@@ -1161,7 +1314,7 @@ print("CHMOD_EVASION_PLANTED")
     );
 
     assert!(fs::symlink_metadata(workdir.join(".envrc")).is_err());
-    assert!(fs::symlink_metadata(workdir.join(".vscode/tasks.json")).is_err());
+    assert!(fs::symlink_metadata(workdir.join(".vscode")).is_err());
     assert!(fs::symlink_metadata(workdir.join("hidden/.git")).is_err());
     assert!(fs::symlink_metadata(workdir.join("rosub/.git")).is_err());
 

@@ -9,7 +9,7 @@ pub mod ssrf;
 pub mod state;
 
 pub use audit::{AuditEmitter, AuditEvent, AuditSink, StderrAuditSink};
-pub use ca::{CaError, EphemeralCa, default_upstream_roots};
+pub use ca::{CaError, EphemeralCa, default_upstream_roots, upstream_roots_with_extra_pem};
 pub use proxy::{serve_stream, start_tcp_proxy};
 pub use ssrf::{DialError, resolve_and_connect};
 pub use state::{

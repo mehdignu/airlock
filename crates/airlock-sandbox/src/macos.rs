@@ -1,4 +1,9 @@
-//! macOS `sandbox-exec` Seatbelt profile generator (SPEC S6, S11).
+//! Experimental macOS `sandbox-exec` Seatbelt profile generator (SPEC S6, S11).
+//!
+//! Uses a strict **deny-by-default** (`(deny default)`) allowlist profile rather than an
+//! `(allow default)` blocklist so Keychain (`SecurityServer`), `launchd`, LaunchServices,
+//! AppleEvents, Pasteboard, `mDNSResponder`, and arbitrary XPC/Mach services are blocked
+//! by default.
 //!
 //! Profile generation is compiled on all platforms so it can be unit-tested in Linux CI.
 
@@ -7,13 +12,15 @@ use std::path::{Path, PathBuf};
 
 use crate::config::{SandboxSpec, expand_tilde};
 
-/// Generates a strict Seatbelt (`.sb`) profile for macOS `sandbox-exec`:
-/// - Denies ALL IPv4/IPv6 network outbound except `localhost:<exact_proxy_port>` (SPEC S6)
-/// - Explicitly blocks `mDNSResponder`, LaunchServices (`open`), AppleEvents (`osascript`),
-///   and Pasteboard Mach IPC (SPEC S6, S11)
-/// - Restricts file writes strictly to `workspace_dir` + `session_tmp_dir` while blocking
-///   `.git/config`, `.git/hooks`, `airlock.yaml`, and workspace auto-exec files (SPEC S11)
-/// - Denies reads of host credential stores (`~/.ssh`, `~/.aws`, etc.) (SPEC S11)
+/// Generates a strict deny-by-default Seatbelt (`.sb`) profile for macOS `sandbox-exec`:
+/// - Starts from `(deny default)` (no ambient Mach/XPC, Keychain, launchd, or network access)
+/// - Allows ONLY TCP outbound to `localhost:<exact_proxy_port>` (SPEC S6)
+/// - Allows only minimal POSIX libSystem Mach lookups (`logger`, `opendirectoryd.libinfo`)
+/// - Restricts file writes strictly to canonicalized `workspace_dir` + `session_tmp_dir` +
+///   optional `agent_state_dir` while blocking `.git` renames, nested `.git` repos,
+///   `.git/config`, `.git/hooks`, `.gitmodules`, `.claude`, `.vscode`, `.envrc`, `.mcp.json`,
+///   and the active policy file (SPEC S11)
+/// - Denies reads of host credential stores, saved logins, macOS Keychains, and the active policy file.
 pub fn generate_seatbelt_profile(
     proxy_port: u16,
     spec: &SandboxSpec,
@@ -21,40 +28,68 @@ pub fn generate_seatbelt_profile(
 ) -> String {
     let mut sb = String::new();
     sb.push_str("(version 1)\n");
-    sb.push_str("(allow default)\n\n");
+    sb.push_str("(deny default)\n\n");
 
-    // 1. Network isolation: deny everything (IPv4, IPv6, UDP, DNS, other localhost ports),
-    //    allowing ONLY TCP outbound to the exact Airlock local proxy port.
+    // 1. Minimal process, dyld, sysctl, and same-sandbox signaling permissions.
+    sb.push_str("; --- Minimal Process & Runtime Allowlist ---\n");
+    sb.push_str("(allow process-exec process-fork)\n");
+    sb.push_str("(allow process-info* (target same-sandbox))\n");
+    sb.push_str("(allow signal (target same-sandbox))\n");
+    sb.push_str("(allow sysctl-read)\n");
+    sb.push_str("(allow file-map-executable)\n");
+    sb.push_str("(allow ipc-posix-shm-read-data)\n");
+    sb.push_str("(allow file-ioctl (literal \"/dev/tty\") (literal \"/dev/null\") (literal \"/dev/zero\") (subpath \"/dev/fd\"))\n\n");
+
+    // 2. Minimal Mach IPC allowlist ONLY (Keychain/SecurityServer, launchd, mDNSResponder,
+    //    LaunchServices, AppleEvents, and Pasteboard are ALL denied by `(deny default)`).
+    sb.push_str("; --- Minimal libSystem Mach Allowlist (SPEC S6, S11) ---\n");
+    sb.push_str("(allow mach-lookup\n");
+    for service in [
+        "com.apple.system.logger",
+        "com.apple.system.notification_center",
+        "com.apple.system.opendirectoryd.libinfo",
+        "com.apple.system.DirectoryService.libinfo_v1",
+    ] {
+        sb.push_str(&format!("    (global-name \"{}\")\n", escape_sb(service)));
+    }
+    sb.push_str(")\n\n");
+
+    // 3. Network isolation: `(deny default)` denies all IPv4/IPv6/UDP/DNS/Unix/PF_SYSTEM
+    //    connections. Outbound connections are restricted strictly to TCP `localhost:<exact_proxy_port>`.
     sb.push_str("; --- Network Isolation (SPEC S6) ---\n");
-    sb.push_str("(deny network*)\n");
     sb.push_str(&format!(
         "(allow network-outbound (remote tcp \"localhost:{proxy_port}\"))\n\n"
     ));
 
-    // 2. Mach IPC isolation: block DNS via mDNSResponder, `open` via LaunchServices,
-    //    `osascript` via AppleEvents, and clipboard exfiltration via Pasteboard.
-    sb.push_str("; --- Host IPC & DNS Bypass Blocking (SPEC S6, S11) ---\n");
-    for service in [
-        "com.apple.dnssd.service",
-        "com.apple.SystemConfiguration.DNSConfiguration",
-        "com.apple.mDNSResponder",
-        "com.apple.lsd",
-        "com.apple.coreservices.launchservicesd",
-        "com.apple.coreservices.appleevents",
-        "com.apple.pasteboard.1",
-        "com.apple.pboard",
-    ] {
+    // 4. Filesystem read allowlist with explicit denials for credentials, Keychains, & active policy.
+    sb.push_str("; --- Filesystem Read Access & Credential Denials (SPEC S11) ---\n");
+    sb.push_str("(allow file-read* file-read-metadata)\n");
+    for denied_read in &spec.filesystem.deny_read {
+        let resolved = expand_tilde(denied_read, home);
         sb.push_str(&format!(
-            "(deny mach-lookup (global-name \"{}\"))\n",
-            escape_sb(service)
+            "(deny file-read* (subpath \"{}\") (literal \"{}\"))\n",
+            escape_sb(&resolved.to_string_lossy()),
+            escape_sb(&resolved.to_string_lossy())
         ));
     }
-    sb.push_str("(deny network-outbound (remote unix-socket (path-literal \"/var/run/mDNSResponder\")))\n\n");
+    for mac_secret_path in [
+        "~/Library/Keychains",
+        "/Library/Keychains",
+        "~/Library/Cookies",
+        "~/Library/Application Support/1Password",
+        "~/Library/Group Containers/2BUA8C4S2C.com.1password",
+    ] {
+        let resolved = expand_tilde(mac_secret_path, home);
+        sb.push_str(&format!(
+            "(deny file-read* (subpath \"{}\") (literal \"{}\"))\n",
+            escape_sb(&resolved.to_string_lossy()),
+            escape_sb(&resolved.to_string_lossy())
+        ));
+    }
 
-    // 3. Filesystem write confinement: deny all writes by default, allow only workspace + session tmp + tty/null.
-    sb.push_str("; --- Filesystem Write Confinement (SPEC S11) ---\n");
-    sb.push_str("(deny file-write*)\n");
-    sb.push_str("(allow file-write* (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/tty\") (subpath \"/dev/fd\"))\n");
+    // 5. Filesystem write confinement: only workspace + session tmp + optional agent_state_dir + tty/null.
+    sb.push_str("\n; --- Filesystem Write Confinement (SPEC S11) ---\n");
+    sb.push_str("(allow file-write* (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/tty\") (literal \"/dev/dtracehelper\") (subpath \"/dev/fd\"))\n");
     sb.push_str(&format!(
         "(allow file-write* (subpath \"{}\"))\n",
         escape_sb(&spec.workspace_dir.to_string_lossy())
@@ -79,21 +114,19 @@ pub fn generate_seatbelt_profile(
         }
     }
 
-    // Prevent renaming/removing parent directories of protected `deny_write` paths
+    // Prevent renaming/removing parent directories of protected `deny_write` paths & active policy
     // (e.g. `rename(".git", ".git.old")` bypass) while still allowing normal writes/unlinks
     // inside `.git/` (`index.lock`, `HEAD`, objects) via exact `(literal ...)`.
     let mut protected_parents: BTreeSet<PathBuf> = BTreeSet::new();
     protected_parents.insert(spec.workspace_dir.join(".git"));
     for denied in &spec.filesystem.deny_write {
         let resolved = resolve_against_workspace(denied, &spec.workspace_dir, home);
-        let mut cursor = resolved.parent();
-        while let Some(parent) = cursor {
-            if parent == spec.workspace_dir || !parent.starts_with(&spec.workspace_dir) {
-                break;
-            }
-            protected_parents.insert(parent.to_path_buf());
-            cursor = parent.parent();
-        }
+        collect_workspace_ancestors(&resolved, &spec.workspace_dir, &mut protected_parents);
+    }
+    if let Some(policy_path) = &spec.active_policy_path
+        && policy_path.starts_with(&spec.workspace_dir)
+    {
+        collect_workspace_ancestors(policy_path, &spec.workspace_dir, &mut protected_parents);
     }
     for parent in protected_parents {
         sb.push_str(&format!(
@@ -114,9 +147,7 @@ pub fn generate_seatbelt_profile(
         escape_sb(&ws_ere)
     ));
 
-    // Explicitly re-deny protected workspace config/persistence files (Seatbelt last-match wins).
-    // Unlike Linux read-only bind mounts, Seatbelt blocks creating non-existent `deny_write` files
-    // (such as `.envrc` or `.mcp.json`) at the kernel level too.
+    // Explicitly re-deny protected workspace config/persistence paths (Seatbelt last-match wins).
     for denied in &spec.filesystem.deny_write {
         let resolved = resolve_against_workspace(denied, &spec.workspace_dir, home);
         sb.push_str(&format!(
@@ -132,18 +163,28 @@ pub fn generate_seatbelt_profile(
         }
     }
 
-    // 4. Host credential store read denials.
-    sb.push_str("\n; --- Host Credential Read Denial (SPEC S11) ---\n");
-    for denied_read in &spec.filesystem.deny_read {
-        let resolved = expand_tilde(denied_read, home);
+    // Protect & hide the active `--policy` file inside the workspace regardless of filename.
+    if let Some(policy_path) = &spec.active_policy_path
+        && policy_path.starts_with(&spec.workspace_dir)
+    {
+        let p = escape_sb(&policy_path.to_string_lossy());
         sb.push_str(&format!(
-            "(deny file-read* (subpath \"{}\") (literal \"{}\"))\n",
-            escape_sb(&resolved.to_string_lossy()),
-            escape_sb(&resolved.to_string_lossy())
+            "(deny file-write* (literal \"{p}\"))\n(deny file-read* (literal \"{p}\"))\n"
         ));
     }
 
     sb
+}
+
+fn collect_workspace_ancestors(target: &Path, workspace: &Path, out: &mut BTreeSet<PathBuf>) {
+    let mut cursor = target.parent();
+    while let Some(parent) = cursor {
+        if parent == workspace || !parent.starts_with(workspace) {
+            break;
+        }
+        out.insert(parent.to_path_buf());
+        cursor = parent.parent();
+    }
 }
 
 fn resolve_against_workspace(
@@ -170,7 +211,7 @@ fn escape_sb(s: &str) -> String {
 }
 
 /// Escapes POSIX Extended Regular Expression metacharacters so workspace paths containing
-/// `.` or `+` (common in macOS `/private/var/folders/...`) match literally in Seatbelt `(regex #"... ")`.
+/// `.` or `+` (common in macOS `/private/var/folders/...`) match literally in Seatbelt `(regex #"...")`.
 fn escape_regex_ere(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
@@ -191,7 +232,7 @@ mod tests {
     use airlock_core::FilesystemConfig;
 
     #[test]
-    fn seatbelt_profile_blocks_dns_ipc_writes_and_credentials() {
+    fn seatbelt_profile_is_deny_default_and_blocks_keychain_ipc_writes_and_credentials() {
         let spec = SandboxSpec {
             command: vec!["claude".into()],
             workspace_dir: "/Users/dev/my-repo".into(),
@@ -203,17 +244,21 @@ mod tests {
             strip_env_keys: vec![],
             env_passthrough: vec![],
             agent_state_dir: None,
+            active_policy_path: Some("/Users/dev/my-repo/custom-policy.yaml".into()),
             allow_degraded_sandbox: false,
         };
         let profile = generate_seatbelt_profile(49152, &spec, Some("/Users/dev"));
-        assert!(profile.contains("(deny network*)"));
+        assert!(profile.contains("(deny default)"));
+        assert!(!profile.contains("(allow default)"));
         assert!(profile.contains("(allow network-outbound (remote tcp \"localhost:49152\"))"));
-        assert!(profile.contains("com.apple.mDNSResponder"));
-        assert!(profile.contains("com.apple.lsd"));
-        assert!(profile.contains("com.apple.coreservices.appleevents"));
+        // Keychain, launchd, mDNSResponder, and LaunchServices MUST NOT be in mach-lookup!
+        assert!(!profile.contains("SecurityServer"));
+        assert!(!profile.contains("mDNSResponder"));
+        assert!(!profile.contains("com.apple.lsd"));
+        assert!(profile.contains("/Users/dev/Library/Keychains"));
         assert!(profile.contains("(deny file-write-unlink (literal \"/Users/dev/my-repo/.git\"))"));
-        assert!(profile.contains("/Users/dev/my-repo/.git/config"));
-        assert!(profile.contains("/Users/dev/my-repo/.envrc"));
+        assert!(profile.contains("/Users/dev/my-repo/.claude"));
+        assert!(profile.contains("/Users/dev/my-repo/custom-policy.yaml"));
         assert!(profile.contains("/Users/dev/.ssh"));
     }
 }

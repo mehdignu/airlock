@@ -342,20 +342,30 @@ async fn handle_l7_request(
         .unwrap_or_else(|| "/".to_string());
     let headers = req.headers().clone();
 
-    // Check CONNECT host == inner HTTP Host header (SPEC S8).
+    // Determine normalized target host and check Host-header identity binding on BOTH
+    // HTTPS (`CONNECT == SNI == Host`) AND plain HTTP (`URI host == Host`, no duplicate Host) (SPEC S8).
+    let normalized_for_mcp = normalize_host(&target_host).ok();
+    let host_header_count = headers.get_all(HOST).iter().count();
     let identity_mismatch = if let Some(expected_host) = &tunnel_host {
-        match extract_host_header_only(&headers) {
-            Some(hdr_host) => normalize_host(&hdr_host)
-                .map(|n| &n != expected_host)
-                .unwrap_or(true),
-            None => true,
+        host_header_count != 1
+            || extract_host_header_only(&headers)
+                .and_then(|hdr_host| normalize_host(&hdr_host).ok())
+                .is_none_or(|n| &n != expected_host)
+    } else if host_header_count > 1 {
+        true
+    } else if host_header_count == 1 {
+        match (
+            &normalized_for_mcp,
+            extract_host_header_only(&headers).and_then(|h| normalize_host(&h).ok()),
+        ) {
+            (Some(uri_host), Some(hdr_host)) => uri_host != &hdr_host,
+            _ => true,
         }
     } else {
         false
     };
 
     // Determine whether this request targets a configured MCP endpoint.
-    let normalized_for_mcp = normalize_host(&target_host).ok();
     let path_for_mcp = airlock_core::validate_and_canonicalize_path(&raw_path_and_query).ok();
     let is_mcp_endpoint = match (&normalized_for_mcp, &path_for_mcp) {
         (Some(h), Some(p)) => state
@@ -469,6 +479,7 @@ async fn handle_l7_request(
     let preflight_bytes = buffered_body.as_ref().map_or(0, |b| b.len() as u64);
 
     // Pure atomic policy evaluation via `airlock-core::evaluate()`.
+    let has_present_ghost = !present_ghost_secrets.is_empty();
     let outcome = {
         let mut sess_guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
         let meta = RequestMetadata {
@@ -477,6 +488,7 @@ async fn handle_l7_request(
             path: &raw_path_and_query,
             body_bytes: preflight_bytes,
             identity_mismatch,
+            plain_http: !use_tls,
             ghost_leak_env,
             foreign_credential_env: foreign_cred_env,
             present_ghost_secrets,
@@ -485,7 +497,10 @@ async fn handle_l7_request(
         };
         let out = evaluate(&sess_guard, &state.policy, &meta);
 
-        // In --audit mode, still hard-block ghost leaks, identity mismatches, and killed sessions!
+        // In --audit mode, still hard-block ghost leaks, ghost-over-plain-HTTP, identity mismatches,
+        // and killed sessions! For normal policy/taint/budget denials in --audit mode, still advance
+        // taint & request/egress counters (without killing) so audit logs accurately warn about
+        // later LOCKED_DOWN and budget-cap violations.
         let hard_security_deny = matches!(
             &out.decision,
             AuthDecision::Deny {
@@ -494,9 +509,33 @@ async fn handle_l7_request(
                     | DenyCode::SessionKilled,
                 ..
             }
-        );
+        ) || (matches!(
+            &out.decision,
+            AuthDecision::Deny {
+                code: DenyCode::InsecureTransport,
+                ..
+            }
+        ) && has_present_ghost);
+
         if !state.config.audit_mode || hard_security_deny {
             *sess_guard = out.next_session.clone();
+        } else {
+            sess_guard.taint_state = out.next_session.taint_state;
+            if matches!(&out.decision, AuthDecision::Allow { .. }) {
+                sess_guard.budget = out.next_session.budget.clone();
+            } else {
+                // Request will proceed in audit mode; reflect its request/egress cost without killing.
+                sess_guard.budget.used_requests = sess_guard
+                    .budget
+                    .used_requests
+                    .saturating_add(1)
+                    .min(sess_guard.budget.max_requests);
+                sess_guard.budget.used_external_egress_bytes = sess_guard
+                    .budget
+                    .used_external_egress_bytes
+                    .saturating_add(preflight_bytes)
+                    .min(sess_guard.budget.max_external_egress_bytes);
+            }
         }
         out
     };
@@ -542,7 +581,8 @@ async fn handle_l7_request(
             let hard_security_deny = matches!(
                 code,
                 DenyCode::GhostTokenLeak | DenyCode::IdentityMismatch | DenyCode::SessionKilled
-            );
+            ) || (*code == DenyCode::InsecureTransport
+                && has_present_ghost);
             if state.config.audit_mode && !hard_security_deny {
                 state.audit.emit(
                     &outcome.next_session.session_id,
@@ -644,12 +684,19 @@ async fn handle_l7_request(
         }
     };
 
-    // Build sanitized upstream headers & URI with Ghost Credentials swapped ONLY for allowed host.
+    // Build sanitized upstream headers & URI.
+    // CRITICAL INVARIANT (SPEC S1, S8): Ghost Credentials are ONLY ever swapped over TLS
+    // (`use_tls == true`) — NEVER over plain HTTP — and `Host` is always canonicalized to
+    // `norm_host` rather than trusting client-supplied `Host` headers.
     let norm_host = normalize_host(&target_host).unwrap_or_else(|_| target_host.clone());
-    let upstream_path = state
-        .vault
-        .swap_uri_for_host(&norm_host, &raw_path_and_query)
-        .unwrap_or(raw_path_and_query);
+    let upstream_path = if use_tls {
+        state
+            .vault
+            .swap_uri_for_host(&norm_host, &raw_path_and_query)
+            .unwrap_or(raw_path_and_query)
+    } else {
+        raw_path_and_query
+    };
     let upstream_uri: Uri = match upstream_path.parse() {
         Ok(u) => u,
         Err(e) => {
@@ -659,14 +706,15 @@ async fn handle_l7_request(
 
     let mut upstream_headers = HeaderMap::new();
     for (name, value) in &headers {
-        if *name == PROXY_AUTHORIZATION {
+        if *name == PROXY_AUTHORIZATION || *name == HOST {
             continue;
         }
         // Strip hop-by-hop headers unless this is a WebSocket upgrade.
         if !is_websocket && is_hop_by_hop(name) {
             continue;
         }
-        if let Ok(val_str) = value.to_str()
+        if use_tls
+            && let Ok(val_str) = value.to_str()
             && let Some(swapped) = state.vault.swap_header_for_host(&norm_host, val_str)
             && let Ok(hv) = HeaderValue::from_str(&swapped)
         {
@@ -675,18 +723,17 @@ async fn handle_l7_request(
         }
         upstream_headers.append(name.clone(), value.clone());
     }
-    if !upstream_headers.contains_key(HOST) {
-        let host_hdr = if (use_tls && target_port == 443) || (!use_tls && target_port == 80) {
-            norm_host.clone()
-        } else {
-            format!("{norm_host}:{target_port}")
-        };
-        if let Ok(hv) = HeaderValue::from_str(&host_hdr) {
-            upstream_headers.insert(HOST, hv);
-        }
+    let canonical_host_hdr = if (use_tls && target_port == 443) || (!use_tls && target_port == 80) {
+        norm_host.clone()
+    } else {
+        format!("{norm_host}:{target_port}")
+    };
+    if let Ok(hv) = HeaderValue::from_str(&canonical_host_hdr) {
+        upstream_headers.insert(HOST, hv);
     }
 
     // Build upstream request body (either pre-validated buffered bytes or streaming guarded body).
+    let idle_timeout = state.config.timeouts.stream_idle;
     let upstream_body: BoxBody = if let Some(bytes) = buffered_body {
         Full::new(bytes)
             .map_err(|never| -> BoxError { match never {} })
@@ -698,6 +745,8 @@ async fn handle_l7_request(
             host: norm_host.clone(),
             egress_class,
             cancel: conn_token.clone(),
+            idle_timeout,
+            idle_sleep: Box::pin(tokio::time::sleep(idle_timeout)),
         }
         .boxed()
     } else {
@@ -793,11 +842,14 @@ async fn handle_l7_request(
     }
     resp_parts.headers = scrubbed_headers;
 
-    // Stream response chunks back immediately (zero-buffer SSE) while scrubbing any reflected secrets!
+    // Stream response chunks back immediately (zero-buffer SSE) while scrubbing any reflected secrets
+    // and enforcing the per-chunk `stream_idle` timeout (SPEC S1, L1).
     let guarded_resp_body = ScrubbingResponseBody {
         inner: resp_body,
         state: Arc::clone(&state),
         cancel: conn_token,
+        idle_timeout,
+        idle_sleep: Box::pin(tokio::time::sleep(idle_timeout)),
     }
     .boxed();
 
@@ -898,15 +950,16 @@ where
             let (mut cl_r, mut cl_w) = tokio::io::split(TokioIo::new(cl_io));
             let (mut up_r, mut up_w) = tokio::io::split(TokioIo::new(up_io));
 
+            let ws_idle = st_ws.config.timeouts.stream_idle;
             let tok_c2u = tok_ws.clone();
             let c2u = async move {
                 let mut buf = [0u8; 8192];
                 loop {
                     let n = tokio::select! {
                         _ = tok_c2u.cancelled() => break,
-                        res = cl_r.read(&mut buf) => match res {
-                            Ok(0) | Err(_) => break,
-                            Ok(n) => n,
+                        res = tokio::time::timeout(ws_idle, cl_r.read(&mut buf)) => match res {
+                            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+                            Ok(Ok(n)) => n,
                         }
                     };
                     if st_ws
@@ -928,9 +981,9 @@ where
                 loop {
                     let n = tokio::select! {
                         _ = tok_u2c.cancelled() => break,
-                        res = up_r.read(&mut buf) => match res {
-                            Ok(0) | Err(_) => break,
-                            Ok(n) => n,
+                        res = tokio::time::timeout(ws_idle, up_r.read(&mut buf)) => match res {
+                            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+                            Ok(Ok(n)) => n,
                         }
                     };
                     if cl_w.write_all(&buf[..n]).await.is_err() {
@@ -947,13 +1000,16 @@ where
     Ok(resp)
 }
 
-/// Incremental per-chunk egress accounting + ghost-leak detection on streaming request bodies (SPEC S1, S10).
+/// Incremental per-chunk egress accounting, ghost-leak detection, and `stream_idle` timeout
+/// enforcement on streaming request bodies (SPEC S1, S10, L1).
 struct GuardedRequestBody {
     inner: Incoming,
     state: Arc<ProxyState>,
     host: String,
     egress_class: EgressClass,
     cancel: CancellationToken,
+    idle_timeout: std::time::Duration,
+    idle_sleep: Pin<Box<tokio::time::Sleep>>,
 }
 
 impl Body for GuardedRequestBody {
@@ -968,10 +1024,17 @@ impl Body for GuardedRequestBody {
             return Poll::Ready(Some(Err("request stream revoked by Airlock".into())));
         }
         match Pin::new(&mut self.inner).poll_frame(cx) {
-            Poll::Pending => Poll::Pending,
+            Poll::Pending => {
+                if self.idle_sleep.as_mut().poll(cx).is_ready() {
+                    return Poll::Ready(Some(Err("request stream idle timeout exceeded".into())));
+                }
+                Poll::Pending
+            }
             Poll::Ready(None) => Poll::Ready(None),
             Poll::Ready(Some(Err(e))) => Poll::Ready(Some(Err(Box::new(e)))),
             Poll::Ready(Some(Ok(frame))) => {
+                let next_deadline = tokio::time::Instant::now() + self.idle_timeout;
+                self.idle_sleep.as_mut().reset(next_deadline);
                 if let Some(data) = frame.data_ref() {
                     if let Some(leaked) = self.state.vault.detect_ghost_leak(&self.host, &[], data)
                     {
@@ -995,11 +1058,14 @@ impl Body for GuardedRequestBody {
     }
 }
 
-/// Zero-buffer streaming response body wrapper that scrubs reflected real secrets per chunk (SPEC S1, L1).
+/// Zero-buffer streaming response body wrapper that scrubs reflected real secrets per chunk
+/// and enforces `stream_idle` timeout between chunks (SPEC S1, L1).
 struct ScrubbingResponseBody {
     inner: Incoming,
     state: Arc<ProxyState>,
     cancel: CancellationToken,
+    idle_timeout: std::time::Duration,
+    idle_sleep: Pin<Box<tokio::time::Sleep>>,
 }
 
 impl Body for ScrubbingResponseBody {
@@ -1014,10 +1080,17 @@ impl Body for ScrubbingResponseBody {
             return Poll::Ready(Some(Err("response stream revoked by Airlock".into())));
         }
         match Pin::new(&mut self.inner).poll_frame(cx) {
-            Poll::Pending => Poll::Pending,
+            Poll::Pending => {
+                if self.idle_sleep.as_mut().poll(cx).is_ready() {
+                    return Poll::Ready(Some(Err("response stream idle timeout exceeded".into())));
+                }
+                Poll::Pending
+            }
             Poll::Ready(None) => Poll::Ready(None),
             Poll::Ready(Some(Err(e))) => Poll::Ready(Some(Err(Box::new(e)))),
             Poll::Ready(Some(Ok(frame))) => {
+                let next_deadline = tokio::time::Instant::now() + self.idle_timeout;
+                self.idle_sleep.as_mut().reset(next_deadline);
                 let mapped = match frame.into_data() {
                     Ok(data) => {
                         let scrubbed = self.state.vault.scrub_real_secrets_bytes(&data);

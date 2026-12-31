@@ -37,7 +37,7 @@ pub struct PolicyConfig {
     pub agent: String,
     #[serde(default)]
     pub preset: Option<AgentPreset>,
-    #[serde(default)]
+    #[serde(default = "default_initial_taint")]
     pub initial_taint: TaintState,
     #[serde(default)]
     pub budget: BudgetConfig,
@@ -64,6 +64,10 @@ fn default_agent_name() -> String {
     "generic-agent".to_string()
 }
 
+fn default_initial_taint() -> TaintState {
+    TaintState::PrivateOnly
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BudgetConfig {
     #[serde(default = "default_max_requests")]
@@ -79,7 +83,7 @@ pub struct BudgetConfig {
 }
 
 fn default_max_requests() -> u64 {
-    500
+    2000
 }
 fn default_max_external_egress_mb() -> u64 {
     25
@@ -175,8 +179,8 @@ fn default_deny_write() -> Vec<String> {
         "airlock.yaml".to_string(),
         ".envrc".to_string(),
         ".mcp.json".to_string(),
-        ".vscode/tasks.json".to_string(),
-        ".claude/settings.json".to_string(),
+        ".vscode".to_string(),
+        ".claude".to_string(),
     ]
 }
 
@@ -247,6 +251,10 @@ pub struct HostRule {
     pub allow_private_ip: bool,
     #[serde(default)]
     pub allow_loopback: bool,
+    /// When false (default), plain unencrypted HTTP (`http://`) is denied.
+    /// Note: Ghost Credentials are NEVER swapped over plain HTTP even when `allow_http: true`.
+    #[serde(default)]
+    pub allow_http: bool,
     #[serde(default)]
     pub taints_as: Option<TaintKind>,
 }
@@ -288,6 +296,9 @@ pub struct McpRule {
     pub allow_private_ip: bool,
     #[serde(default)]
     pub allow_loopback: bool,
+    /// When false (default), plain unencrypted HTTP (`http://`) is denied on this MCP endpoint.
+    #[serde(default)]
+    pub allow_http: bool,
 }
 
 impl McpRule {

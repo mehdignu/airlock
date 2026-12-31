@@ -4,7 +4,7 @@ preset: claude-code
 initial_taint: PRIVATE_ONLY
 
 budget:
-  max_requests: 500
+  max_requests: 2000
   max_external_egress_mb: 25
   max_llm_egress_mb: 500
   max_consecutive_denies: 15
@@ -41,8 +41,8 @@ filesystem:
     - "airlock.yaml"
     - ".envrc"
     - ".mcp.json"
-    - ".vscode/tasks.json"
-    - ".claude/settings.json"
+    - ".vscode"
+    - ".claude"
   deny_read:
     - "~/.ssh"
     - "~/.aws"

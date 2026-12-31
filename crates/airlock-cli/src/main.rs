@@ -19,6 +19,7 @@ use airlock_core::{
 use airlock_proxy::serve_stream;
 use airlock_proxy::{
     EphemeralCa, KillReason, ProxyConfig, ProxyState, StderrAuditSink, start_tcp_proxy,
+    upstream_roots_with_extra_pem,
 };
 use airlock_sandbox::{SandboxSpec, build_child_env, expand_tilde, generate_seatbelt_profile};
 use anyhow::{Context, Result};
@@ -78,6 +79,11 @@ enum Commands {
         /// Additional TCP ports permitted for HTTPS CONNECT (default: 443).
         #[arg(long = "allow-connect-port")]
         allow_connect_ports: Vec<u16>,
+
+        /// Additional PEM CA certificate bundle trusted for upstream HTTPS connections
+        /// (e.g. corporate/internal PKI or local mock TLS servers).
+        #[arg(long)]
+        upstream_ca: Option<PathBuf>,
 
         /// Optional task ID tag for session audit metadata.
         #[arg(long, default_value = "local-task")]
@@ -179,6 +185,7 @@ fn main() -> ExitCode {
                 allow_degraded_sandbox,
                 agent_state_dir,
                 allow_connect_ports,
+                upstream_ca,
                 task_id,
                 cmd,
             } => {
@@ -191,6 +198,7 @@ fn main() -> ExitCode {
                     allow_degraded_sandbox,
                     agent_state_dir,
                     allow_connect_ports,
+                    upstream_ca,
                     task_id,
                     cmd,
                 )
@@ -248,6 +256,7 @@ async fn run_agent(
     allow_degraded_sandbox: bool,
     cli_agent_state_dir: Option<PathBuf>,
     allow_connect_ports: Vec<u16>,
+    upstream_ca: Option<PathBuf>,
     task_id: String,
     cmd: Vec<String>,
 ) -> i32 {
@@ -257,8 +266,18 @@ async fn run_agent(
         eprintln!("[airlock] warning: failed to set PR_SET_DUMPABLE(0): {e}");
     }
 
-    // 1. Load & validate policy.
-    let policy = match load_policy(policy_path, preset) {
+    // 0. Validate workspace directory: NEVER allow running with `$HOME`, `/`, `/tmp`, or system roots writable!
+    let workspace_dir = std::env::current_dir()
+        .ok()
+        .and_then(|p| fs::canonicalize(&p).ok().or(Some(p)))
+        .unwrap_or_else(|| PathBuf::from("."));
+    if let Err(e) = validate_safe_workspace_dir(&workspace_dir) {
+        eprintln!("[airlock] unsafe workspace directory: {e}");
+        return 126;
+    }
+
+    // 1. Load & validate policy (recording canonical active policy file path for sandbox masking).
+    let (policy, active_policy_path) = match load_policy(policy_path, preset) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("[airlock] policy error: {e}");
@@ -353,6 +372,28 @@ async fn run_agent(
     if !allow_connect_ports.is_empty() {
         proxy_cfg.allowed_connect_ports.extend(allow_connect_ports);
     }
+    if let Some(ca_path) = upstream_ca {
+        let pem = match fs::read(&ca_path) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!(
+                    "[airlock] failed to read --upstream-ca '{}': {e}",
+                    ca_path.display()
+                );
+                return 126;
+            }
+        };
+        match upstream_roots_with_extra_pem(&pem) {
+            Ok(roots) => proxy_cfg.upstream_roots = Some(roots),
+            Err(e) => {
+                eprintln!(
+                    "[airlock] invalid --upstream-ca '{}': {e}",
+                    ca_path.display()
+                );
+                return 126;
+            }
+        }
+    }
 
     let audit_sink = Arc::new(StderrAuditSink::new(json));
     let state = ProxyState::new(session, policy.clone(), vault, ca, proxy_cfg, audit_sink);
@@ -376,11 +417,6 @@ async fn run_agent(
             if no_sandbox { "disabled" } else { "enabled" }
         );
     }
-
-    let workspace_dir = std::env::current_dir()
-        .ok()
-        .and_then(|p| fs::canonicalize(&p).ok().or(Some(p)))
-        .unwrap_or_else(|| PathBuf::from("."));
 
     // Optional persistent sandbox-only agent state dir (`--agent-state-dir` or `filesystem.agent_state_dir`).
     let resolved_agent_state_dir = match prepare_agent_state_dir(
@@ -409,6 +445,7 @@ async fn run_agent(
         strip_env_keys,
         env_passthrough: policy.env.passthrough.clone(),
         agent_state_dir: resolved_agent_state_dir,
+        active_policy_path,
         allow_degraded_sandbox,
     };
 
@@ -722,19 +759,58 @@ fn prepare_agent_state_dir(
     Ok(Some(canon))
 }
 
-fn load_policy(policy_path: Option<&Path>, preset: Option<AgentPreset>) -> Result<PolicyConfig> {
+fn validate_safe_workspace_dir(workspace_dir: &Path) -> Result<()> {
+    for forbidden in [
+        "/",
+        "/tmp",
+        "/private/tmp",
+        "/etc",
+        "/usr",
+        "/var",
+        "/bin",
+        "/sbin",
+        "/home",
+        "/Users",
+    ] {
+        if workspace_dir == Path::new(forbidden) {
+            anyhow::bail!(
+                "refusing to run with '{}' as the writable workspace; cd into a dedicated project directory first",
+                workspace_dir.display()
+            );
+        }
+    }
+    if let Ok(home) = std::env::var("HOME")
+        && !home.is_empty()
+    {
+        let home_canon = fs::canonicalize(&home).unwrap_or_else(|_| PathBuf::from(home));
+        if workspace_dir == home_canon {
+            anyhow::bail!(
+                "refusing to run from your home directory '{}' (that would expose ~/.bashrc, ~/.zshrc, and dotfiles as writable); cd into a dedicated project directory first",
+                workspace_dir.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+fn load_policy(
+    policy_path: Option<&Path>,
+    preset: Option<AgentPreset>,
+) -> Result<(PolicyConfig, Option<PathBuf>)> {
     if let Some(path) = policy_path {
         let yaml =
             fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-        return PolicyConfig::from_yaml(&yaml).map_err(Into::into);
+        let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        return Ok((PolicyConfig::from_yaml(&yaml)?, Some(canon)));
     }
     if let Some(p) = preset {
-        return Ok(PolicyConfig::default_for_preset(p));
+        return Ok((PolicyConfig::default_for_preset(p), None));
     }
     let default_path = Path::new("airlock.yaml");
     if default_path.exists() {
         let yaml = fs::read_to_string(default_path)?;
-        return PolicyConfig::from_yaml(&yaml).map_err(Into::into);
+        let canon = fs::canonicalize(default_path).unwrap_or_else(|_| default_path.to_path_buf());
+        return Ok((PolicyConfig::from_yaml(&yaml)?, Some(canon)));
     }
     anyhow::bail!(
         "no --policy specified and ./airlock.yaml not found (try `airlock init` or `--preset claude-code`)"

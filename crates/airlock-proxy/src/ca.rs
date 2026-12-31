@@ -47,6 +47,7 @@ impl EphemeralCa {
     pub fn generate(bundle_dir: &Path, session_id: &str) -> Result<Self, CaError> {
         let mut params = CertificateParams::default();
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        params.use_authority_key_identifier_extension = true;
         params.key_usages = vec![
             KeyUsagePurpose::KeyCertSign,
             KeyUsagePurpose::CrlSign,
@@ -102,6 +103,8 @@ impl EphemeralCa {
         }
 
         let mut params = CertificateParams::new(vec![normalized_host.to_string()])?;
+        params.use_authority_key_identifier_extension = true;
+        params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
         params
             .distinguished_name
             .push(DnType::CommonName, normalized_host);
@@ -179,6 +182,35 @@ pub fn default_upstream_roots() -> Arc<rustls::RootCertStore> {
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     Arc::new(roots)
+}
+
+/// Builds an upstream `RootCertStore` combining Mozilla WebPKI roots with additional
+/// PEM-encoded CA certificates (e.g. enterprise/internal PKI or local test CAs).
+pub fn upstream_roots_with_extra_pem(
+    extra_pem: &[u8],
+) -> Result<Arc<rustls::RootCertStore>, CaError> {
+    use rustls::pki_types::pem::PemObject;
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let mut reader = std::io::BufReader::new(extra_pem);
+    let mut added = 0usize;
+    for cert_res in CertificateDer::pem_reader_iter(&mut reader) {
+        let cert = cert_res.map_err(|e| {
+            CaError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("invalid PEM certificate: {e}"),
+            ))
+        })?;
+        roots.add(cert)?;
+        added += 1;
+    }
+    if added == 0 {
+        return Err(CaError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "no PEM certificates found in --upstream-ca file",
+        )));
+    }
+    Ok(Arc::new(roots))
 }
 
 #[cfg(test)]

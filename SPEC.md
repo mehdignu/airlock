@@ -1,8 +1,8 @@
-# Airlock Formal Specification (`SPEC.md`)
+# Airlock Security Invariants & Design Specification (`SPEC.md`)
 
-This document defines the **Safety Invariants**, **Liveness / Timeousness Properties**, **Environment Assumptions**, **CLI Exit Codes**, and **Agent-Readable Error Schema** for Airlock.
+This document is the prose design specification defining the **Safety Invariants**, **Liveness / Timeousness Properties**, **Environment Assumptions**, **CLI Exit Codes**, and **Agent-Readable Error Schema** for Airlock.
 
-Every change to `airlock-core`, `airlock-proxy`, `airlock-sandbox`, or `airlock-cli` must preserve these invariants and update this specification first when behavior changes.
+Every change to `airlock-core`, `airlock-proxy`, `airlock-sandbox`, or `airlock-cli` must preserve these invariants and update this specification when behavior changes.
 
 ---
 
@@ -10,6 +10,7 @@ Every change to `airlock-core`, `airlock-proxy`, `airlock-sandbox`, or `airlock-
 
 ### S1 — Zero Secret Leakage
 - A real secret value MUST NEVER be transmitted to any host outside its configured `allowed_hosts`.
+- A real secret value MUST NEVER be transmitted or swapped over plain HTTP (`!use_tls`). Any plain-HTTP request carrying a Ghost Credential MUST be hard-denied with `DenyCode::InsecureTransport` (even if the rule sets `allow_http: true` or `--audit` mode is enabled).
 - Real secret values MUST NEVER appear in child process environments, CLI stdout/stderr, `--json` audit streams, HTTP `403` bodies, or files on disk.
 - Child environments use an **allowlist-by-default** model: only safe baseline locale/terminal/toolchain variables plus variables explicitly listed in `env.passthrough` (excluding dangerous host IPC/loader vars and secret source vars) are forwarded to the child process.
 - Real secret values and the ephemeral Root CA private key MUST be held only in host RAM and zeroized on drop (`zeroize`).
@@ -22,6 +23,7 @@ Every change to `airlock-core`, `airlock-proxy`, `airlock-sandbox`, or `airlock-
   - `(true,  false) => PrivateOnly`
   - `(false, true)  => UntrustedOnly`
   - `(true,  true)  => LockedDown`
+- Because coding agents run inside local workspaces that may already hold private source code or configuration before any network request is made, `PolicyConfig::initial_taint` defaults to **`PrivateOnly`** (fail-closed) unless explicitly overridden to `Clean`.
 - Without an explicit host-authenticated override, `private_loaded` and `untrusted_seen` are strictly monotonic (`false -> true` only). Once both are `true`, `taint_state` MUST equal `LockedDown`.
 
 ### S3 — Lockdown Containment
@@ -43,41 +45,44 @@ Every change to `airlock-core`, `airlock-proxy`, `airlock-sandbox`, or `airlock-
 - `airlock-proxy` resolves DNS **once** per upstream dial, canonicalizes every resolved IP (unmapping IPv4-mapped IPv6 addresses such as `::ffff:169.254.169.254` and `::ffff:127.0.0.1`), validates the IP against the SSRF blocklist, and connects directly to the validated `SocketAddr`.
 - Loopback (`127.0.0.0/8`, `::1`), link-local / cloud metadata (`169.254.0.0/16`, `fe80::/10`), private RFC1918 (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), CGNAT (`100.64.0.0/10`), IPv6 ULA (`fc00::/7`), unspecified (`0.0.0.0`, `::`), multicast, and broadcast addresses are DENIED unless the matching rule explicitly sets `allow_private_ip: true`.
 
-### S8 — Canonical Framing, MCP Strictness & Identity Binding
+### S8 — Canonical Framing, Transport Security, MCP Strictness & Identity Binding
+- Plain HTTP (`!use_tls`) is DENIED by default (`DenyCode::InsecureTransport`) unless the matched host or MCP rule explicitly sets `allow_http: true` (and even then, Ghost Credentials are NEVER swapped over plain HTTP; see `S1`).
+- For plain HTTP requests:
+  - Duplicate `Host` headers are forbidden, and the request URI authority host MUST exactly equal the `Host` header (case-insensitive, normalized); any mismatch returns `Deny { code: IdentityMismatch, trigger_kill: true }`.
+  - Forwarded upstream requests always overwrite `Host` with the canonical validated host.
 - For HTTPS `CONNECT` tunnels:
   - Only explicitly permitted ports (default `443`) are allowed.
   - TLS termination inside `CONNECT` is mandatory; blind non-TLS TCP passthrough is forbidden.
-  - `CONNECT` authority hostname MUST exactly equal the TLS ClientHello SNI AND the inner HTTP `Host` header (case-insensitive, normalized); any mismatch returns `Deny { code: IdentityMismatch, trigger_kill: true }`.
+  - Duplicate `Host` headers are forbidden, and `CONNECT` authority hostname MUST exactly equal the TLS ClientHello SNI AND the inner HTTP `Host` header (case-insensitive, normalized); any mismatch returns `Deny { code: IdentityMismatch, trigger_kill: true }`.
 - Request paths MUST be canonicalized and validated before rule matching: any path containing `..`, `%2e`, `%2f`, `\`, `%5c`, `\0`, `%00`, or control characters, or not starting with `/`, is rejected with `Deny { code: InvalidPath, .. }`.
 - On configured MCP endpoints:
   - Inspection fails closed on unparseable JSON-RPC, duplicate JSON object keys, unsupported `Content-Encoding`, or decompressed bodies exceeding the inspection size limit (`4 MiB`).
   - JSON-RPC batch arrays MUST have every element inspected; a single denied element denies the entire batch.
+  - `allow_tools` is a **fail-closed allowlist**: an empty `allow_tools` list denies ALL `tools/call` requests, and omitting `taint_tools_as_untrusted` defaults all `tools/call` invocations to `TaintKind::Untrusted`.
   - `tools/call`, `resources/read`, `prompts/get`, and `sampling/createMessage` are all subject to MCP policy.
 
 ### S9 — Credential Pinning & Per-Tool Tainting
 - On hosts protected by a secret rule with `reject_foreign_credentials: true` (including `trusted_infra` LLM APIs), any request carrying an `Authorization`, `x-api-key`, or `api-key` credential that does NOT match Airlock's configured ghost token is denied (`Deny { code: ForeignCredentialRejected, .. }`).
 - Package registries are never classified as `trusted_infra`; they default to read-only (`GET`) and taint sessions as `UntrustedOnly` / `LockedDown`.
-- Endpoints and MCP tools configured with `taint_tools_as_untrusted` / `taints_as: UNTRUSTED` mark `untrusted_seen = true` even on internal/org hosts.
+- Endpoints and MCP tools configured with `taint_tools_as_untrusted` / `taints_as: UNTRUSTED` (or MCP rules omitting `taint_tools_as_untrusted`) mark `untrusted_seen = true` even on internal/org hosts.
 
 ### S10 — Active Stream Revocation & Incremental Accounting
 - When a session transitions into `LockedDown`, `airlock-proxy` MUST immediately cancel all active keep-alive HTTP streams and WebSocket tunnels to hosts not allowed in `rules.on_lockdown.allow`.
 - Streaming request egress bytes MUST be accounted and enforced **per chunk** as bytes arrive, aborting the upstream stream immediately if the cap is exceeded.
 
 ### S11 — Filesystem, Cache & Host-IPC Confinement
-- On Linux (Landlock LSM + `CLONE_NEWNS` + `CLONE_NEWIPC` + `seccomp-bpf`) and macOS (Seatbelt):
+- `airlock run` MUST refuse to start (`exit 126`) when invoked from `$HOME`, `/`, `/tmp`, `/private/tmp`, `/etc`, `/usr`, `/var`, `/bin`, `/sbin`, `/home`, or `/Users` so broad user/system dotfiles (e.g. `~/.bashrc`, `~/.profile`) are never placed inside a writable workspace.
+- On Linux (Landlock LSM + `CLONE_NEWNS` + `CLONE_NEWIPC` + `seccomp-bpf`) and macOS (Experimental `(deny default)` Seatbelt):
   - Sandbox hardening **fails closed** by default if critical mount isolation or Landlock ABI v3+ enforcement (`WriteFile` + `Refer` + `Truncate`) cannot be applied, unless the user explicitly passes `--allow-degraded-sandbox` or `--no-sandbox`. When a kernel supports ABI v3+ but lacks newer ABI v5/v6 features (`RulesetStatus::PartiallyEnforced`), Airlock emits an explicit warning on stderr.
-  - Writes are confined to the workspace directory and Airlock's isolated ephemeral session temp directory.
-  - On Linux, host `/tmp`, `/dev/shm`, and `/var/tmp` are replaced with fresh private `tmpfs` mounts (preserving only `workspace_dir` if it resides under `/tmp`), eliminating access to host Unix sockets (`tmux`, X11, `ssh-agent`, VS Code IPC) alongside Landlock ABI v6 abstract-socket/signal scoping.
+  - Writes are confined to the workspace directory, Airlock's isolated ephemeral session temp directory, and any explicitly configured out-of-workspace `agent_state_dir`.
+  - On Linux, host `/tmp`, `/dev/shm`, and `/var/tmp` are replaced with fresh private `tmpfs` mounts (preserving only `workspace_dir` and `agent_state_dir` if they reside under `/tmp`), eliminating access to host Unix sockets (`tmux`, X11, `ssh-agent`, VS Code IPC) alongside Landlock ABI v6 abstract-socket/signal scoping.
   - On Linux, `seccomp-bpf` blocks terminal command-injection ioctls (`TIOCSTI` `0x5412`, `TIOCLINUX` `0x541C`, checked as 32-bit `Dword`), blocks `io_uring` (`io_uring_setup`, `io_uring_enter`, `io_uring_register`), and blocks creating new `AF_UNIX` sockets by default (`filesystem.allow_unix_sockets: false`, while keeping anonymous `socketpair` allowed), preventing access to host Unix sockets anywhere in `$HOME` (e.g., 1Password, Docker Desktop) or `/run`.
-  - Writes to `.git/config`, `.git/hooks`, `.gitmodules`, `airlock.yaml`, `.envrc`, `.mcp.json`, `.vscode/tasks.json`, and `.claude/settings.json`—as well as pre-existing nested `.git` repos and submodule `.git/modules/**/config|hooks`—are denied by default. Existing parent directories (`.git`, `.vscode`, `.claude`, and parents of nested `.git` repos) are anchored as self-bind-mounts on Linux (`EBUSY` on `rename()`) and denied `file-write-unlink` on macOS Seatbelt (which also blocks creating nested `.git` repos via kernel regex). On Linux, any previously non-existent `deny_write` regular file is moved to a `0700` quarantine directory and any newly created directory (such as a nested `sub/.git` repo) is **renamed in place** (`.git.airlock-quarantined-<session_id>`) before exiting (`exit 194`), including on `SIGINT`, `SIGTERM`, `SIGHUP`, and `SIGQUIT`—preserving 100% of commit history while neutralizing Git hooks/config. Host cleanup inspects every path component with `lstat`, never follows symlinks outside the workspace, temporarily restores owner `u+rwx` on unreadable/read-only non-symlink workspace folders (`chmod 0000`/`0500`) to retry scanning and renaming, and explicitly reports any entry that still cannot be read or quarantined (`exit 194`). If the pre-launch BFS directory scan hits its cap (`200,000` dirs), unseen nested `.git` repos are surfaced as notices without auto-renaming, while a post-run directory flood after a clean pre-scan flags exit `194`.
-  - Reads of `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `~/.netrc`, `~/.config/gh`, `~/.claude/.credentials.json`, `~/.codex/auth.json`, `~/.npmrc`, `~/.git-credentials`, `~/.docker/config.json`, `~/.pypirc`, `~/.cargo/credentials.toml`, and `~/.cargo/credentials` are denied by default.
+  - On macOS (**Experimental**), Seatbelt starts from **`(deny default)`**, allowing only minimal process execution, read access (excluding credential/Keychain paths and active policy files), writes strictly to workspace + session temp + `agent_state_dir`, outbound TCP strictly to `localhost:<exact_proxy_port>`, and minimal `libSystem` Mach services (`logger`, `opendirectoryd.libinfo`, `DirectoryService.libinfo_v1`), blocking Keychain (`SecurityServer`), `launchd`, `mDNSResponder`, LaunchServices, AppleEvents, and Pasteboard by default.
+  - Writes to `.git/config`, `.git/hooks`, `.gitmodules`, `airlock.yaml`, the **active `--policy` file** (regardless of filename), `.envrc`, `.mcp.json`, all of `.vscode/`, and all of `.claude/` (including `.claude/settings.json`, `.claude/settings.local.json`, and hooks)—as well as pre-existing nested `.git` repos and submodule `.git/modules/**/config|hooks`—are denied by default. Existing parent directories (`.git`, `.vscode`, `.claude`, and parents of nested `.git` repos) are anchored as self-bind-mounts on Linux (`EBUSY` on `rename()`) and denied `file-write-unlink` on macOS Seatbelt (which also blocks creating nested `.git` repos via kernel regex).
+  - On Linux, any previously non-existent `deny_write` regular file is moved to a `0700` quarantine directory and any newly created directory (such as `.claude/` or a nested `sub/.git` repo) is **renamed in place** (`.git.airlock-quarantined-<session_id>`) before exiting (`exit 194`), including on `SIGINT`, `SIGTERM`, `SIGHUP`, and `SIGQUIT`—preserving 100% of commit history while neutralizing Git hooks/config. Exception: a fresh top-level `git init` in a previously non-git workspace is allowed to complete cleanly (`exit 0`) *only* if its `.git/config` passes a strict fail-closed allowlist of benign `[core]`/`[user]`/`[init]`/`[branch]` keys and `.git/hooks` contains only `*.sample` files; otherwise the entire `.git` directory is quarantined in place (`exit 194`). Host cleanup inspects every path component with `lstat`, never follows symlinks outside the workspace, temporarily restores owner `u+rwx` on unreadable/read-only non-symlink workspace folders (`chmod 0000`/`0500`) to retry scanning and renaming, and explicitly reports any entry that still cannot be read or quarantined (`exit 194`). If the pre-launch BFS directory scan hits its cap (`200,000` dirs), unseen nested `.git` repos are surfaced as notices without auto-renaming, while a post-run directory flood after a clean pre-scan flags exit `194`.
+  - Reads of `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `~/.netrc`, `~/.config/gh`, `~/.claude/.credentials.json`, `~/.codex/auth.json`, `~/.npmrc`, `~/.git-credentials`, `~/.docker/config.json`, `~/.pypirc`, `~/.cargo/credentials.toml`, `~/.cargo/credentials`, and (on macOS) `~/Library/Keychains` / `~/Library/Group Containers/2BUA8C4S2C.com.1password` are denied by default.
   - Tool caches (`CARGO_HOME`, `NPM_CONFIG_CACHE`, `PIP_CACHE_DIR`, `TMPDIR`, `XDG_CACHE_HOME`) are redirected into the ephemeral session temp directory, and agent runtime state (`XDG_STATE_HOME`, `XDG_DATA_HOME`, `CLAUDE_CONFIG_DIR`, `CODEX_HOME`) is redirected either into the ephemeral session temp directory (default) or an explicit isolated per-project `filesystem.agent_state_dir` / `--agent-state-dir` (validated outside the workspace and separate from host `~/.claude`/`~/.codex`).
-  - Host IPC sockets (`docker.sock`, `podman`, `containerd`, `/run/user/<uid>`, `~/.1password`, `~/.docker/desktop`, `~/.colima`, `~/.orbstack`, `systemd-resolved`, D-Bus, X11/Wayland, `$SSH_AUTH_SOCK`, `$TMUX`, macOS `mDNSResponder`, LaunchServices, AppleEvents, Pasteboard) are masked or blocked.
-
-### S12 — Control-Plane Privilege Separation & Policy Integrity (Milestone 4)
-- Remote control-plane tokens are role-separated (`enforcer` vs. `approver`); an `enforcer` token MUST NOT be permitted to approve `RequireApproval` decisions or reset session taint.
-- Remote policy bundles MUST carry valid Ed25519 signatures verified against a pinned org public key and strictly monotonic policy version numbers.
-- Cloud audit events MUST strip URL query strings by default and include monotonic `event_seq` idempotency keys plus SHA-256 hash chaining (`prev_sha256`).
+  - Host IPC sockets (`docker.sock`, `podman`, `containerd`, `/run/user/<uid>`, `~/.1password`, `~/.docker/desktop`, `~/.colima`, `~/.orbstack`, `systemd-resolved`, D-Bus, X11/Wayland, `$SSH_AUTH_SOCK`, `$TMUX`, macOS Keychain, `launchd`, `mDNSResponder`, LaunchServices, AppleEvents, Pasteboard) are masked or blocked.
 
 ---
 
@@ -89,8 +94,7 @@ Every change to `airlock-core`, `airlock-proxy`, `airlock-sandbox`, or `airlock-
   - Upstream TLS handshake: `10s`
   - Client TLS handshake / request header read: `15s`
   - Upstream response header (first byte): `120s` (accommodates slow LLM reasoning TTFT)
-  - Streaming body chunk idle timeout: `120s`
-  - Control-plane RPC timeout: `5s`
+  - Streaming body chunk idle timeout (`stream_idle`): `120s` — actively enforced on streaming request bodies, streaming response bodies, and WebSocket splice loops
 - Proxied responses (especially `text/event-stream` SSE and WebSockets) MUST stream chunks immediately without buffering the full body.
 - Upstream `Alt-Svc` headers MUST be stripped so clients do not stall attempting blocked UDP HTTP/3 (QUIC) connections.
 
@@ -100,17 +104,14 @@ Every change to `airlock-core`, `airlock-proxy`, `airlock-sandbox`, or `airlock-
 ### L3 — Drop-Safety & Resource Cleanup
 - Dropping proxy/sandbox guards on normal exit, cancellation, signal, or panic MUST remove temporary CA bundle files, ephemeral cache/temp directories, and local control sockets, leaving zero orphaned child processes.
 
-### L4 — Predictable Control-Plane Degradation & Kill Lease
-- Remote control-plane partitions, timeouts, packet reorderings, or missed WebSocket heartbeat ACKs MUST fail closed within the bounded RPC/lease timeout without deadlocking local request handling or teardown.
-
 ---
 
 ## 3. Environment Assumptions
 
-- **Linux:** Kernel >= 5.13 (for Landlock LSM) with unprivileged user namespaces enabled (`kernel.unprivileged_userns_clone=1` and no blocking AppArmor restriction on the `airlock` binary).
-- **macOS:** `sandbox-exec` available on the host OS.
+- **Linux:** Kernel `>= 6.2` (Landlock LSM ABI v3+ for `WriteFile` + `Refer` + `Truncate`) with unprivileged user namespaces enabled (`kernel.unprivileged_userns_clone=1` and no blocking AppArmor restriction on the `airlock` binary). Kernels `5.13–6.1` lack Landlock ABI v3 and require opting into `--allow-degraded-sandbox`.
+- **macOS (Experimental):** `sandbox-exec` available on the host OS. Airlock uses a `(deny default)` Seatbelt allowlist profile, but macOS support is labeled **Experimental** because Apple has deprecated `sandbox-exec` and the profile has not yet received an independent external security audit.
 - **Protocol Scope (v1):** HTTP/1.1, HTTPS (`CONNECT` + TLS), SSE, and WebSockets over explicit proxy configuration (`HTTP_PROXY` / `HTTPS_PROXY`). Non-HTTP raw TCP/database protocols are deferred to v1.5+.
-- **Local Workspace Readability:** Files inside the writable workspace (excluding explicitly denied config/secret paths) are readable by the coding agent by design; Airlock prevents their exfiltration over the network or via delayed persistence outside the workspace.
+- **Local Workspace Readability:** Files inside the writable workspace (excluding explicitly denied config/secret/policy paths) are readable by the coding agent by design; Airlock starts in `PRIVATE_ONLY` by default and prevents exfiltration over the network or via delayed persistence outside the workspace.
 
 ---
 

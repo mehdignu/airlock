@@ -108,6 +108,10 @@ pub struct SandboxSpec {
     /// inside `session_tmp_dir` and wiped on exit.
     #[serde(default)]
     pub agent_state_dir: Option<PathBuf>,
+    /// Canonical path of the active policy file passed via `--policy` (or `./airlock.yaml`),
+    /// protected & masked inside the sandbox regardless of filename if inside the workspace.
+    #[serde(default)]
+    pub active_policy_path: Option<PathBuf>,
     /// If true, warn and continue when an OS sandbox hardening step (e.g. Landlock or a mount)
     /// is unsupported by the host kernel. Default is false (fail closed).
     #[serde(default)]
@@ -291,6 +295,7 @@ mod tests {
                 "REAL_ANTHROPIC_API_KEY".into(),
             ],
             agent_state_dir: None,
+            active_policy_path: None,
             allow_degraded_sandbox: false,
         };
 

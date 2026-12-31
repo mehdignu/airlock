@@ -383,18 +383,13 @@ Verify **both** the pure core (for safety) **and** the impure I/O wrapper (for l
 - [x] Implement instant kill switch (`Ctrl+C`, budget/leak trip, host-only `airlock kill <session_id>`) dropping active sockets and `SIGKILL`ing the entire child tree within `< 500ms`.
 - [ ] **Verification Gate (Remaining):** Add `Kani` proof harnesses for S1–S4/S8/S9, `shuttle` concurrency & drop-safety tests, `turmoil` fault-injection tests, and `cargo-fuzz` targets *(E2E Lethal Trifecta, MCP gzip/batch smuggling, `setsid()` kill, and retry-loop circuit breaker tests already passing)*.
 
-### Milestone 4: Cloudflare Durable Object Control Plane (Week 5–6)
-- [ ] Compile `airlock-core` to `wasm32-unknown-unknown` and load it inside `gateway/` (Cloudflare Worker + Durable Object).
-- [ ] Implement role-separated session JWTs (`enforcer` vs. `approver`), Ed25519-signed monotonic policy bundles, query-stripped hash-chained audit logs, and `event_seq` idempotency (S12).
-- [ ] Enforce fail-closed behavior with bounded RPC timeouts and a heartbeat-leased WebSocket kill switch (L4).
-- [ ] **Verification Gate:** `turmoil` fault-injection tests for gateway partitions, packet reorderings, stalled kill-switch heartbeats, and policy downgrade/replay attempts (S12/L4); WASM vs. native conformance tests.
+### Milestone 4: Cloud Control Plane — **SHELVED**
+> **Status:** Intentionally shelved. Airlock prioritizes hardening, testing, and independently auditing the local proxy and OS sandbox (`airlock-core`, `airlock-proxy`, `airlock-sandbox`, `airlock-cli`) before adding any remote control-plane complexity. `airlock-core` remains pure and `wasm32-unknown-unknown`-compatible as a clean boundary, without shipping cloud/Durable Object features.
 
-### Future (v2 — Autonomous Fleets & High-Assurance Proofs)
-- [ ] Multi-hop Agent-to-Agent (A2A) cryptographic delegation tokens with scope attenuation.
-- [ ] Tier-2 Supervisor Oracle LLM (e.g., via BAML / structured outputs) for unattended `REQUIRE_APPROVAL` decisions.
-- [ ] Non-HTTP TCP / database protocol support (SOCKS5 / transparent proxy for Postgres/Redis).
-- [ ] Full **Aeneas → Lean 4** functional proofs of `airlock-core` and **Veil** model checking for distributed A2A delegation protocols.
-- [ ] Native macOS `NETransparentProxyProvider` / Linux eBPF (`aya`) background daemon.
+### Next Priorities (Hardening & Independent Verification)
+- [ ] Independent external security review of `airlock-proxy`, Linux containment, and the experimental `(deny default)` macOS Seatbelt profile.
+- [ ] Add `cargo-fuzz` targets for HTTP/MCP parsing and secret scrubbing, plus `shuttle` concurrency & drop-safety tests.
+- [ ] Non-HTTP TCP / database protocol support (SOCKS5 / transparent proxy for Postgres/Redis) only after core HTTP/HTTPS/sandbox boundaries are audited.
 
 ---
 

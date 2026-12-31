@@ -30,3 +30,6 @@ hyper-util.workspace = true
 http.workspace = true
 http-body-util.workspace = true
 bytes.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true

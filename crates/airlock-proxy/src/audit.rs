@@ -1,4 +1,4 @@
-//! Structured audit event model and logging sink (SPEC S1, S12).
+//! Structured audit event model and logging sink (SPEC S1).
 //!
 //! Strips query strings from paths and never records real secret values.
 
@@ -16,7 +16,7 @@ pub struct AuditEvent {
     pub session_id: String,
     pub method: String,
     pub host: String,
-    /// Query-stripped canonical path (SPEC S12).
+    /// Query-stripped canonical path (SPEC S1).
     pub path: String,
     pub decision: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -106,7 +106,7 @@ impl AuditEmitter {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
-        // Strip query string and fragment before logging/emitting audit metadata (SPEC S12).
+        // Strip query string and fragment before logging/emitting audit metadata (SPEC S1).
         let clean_path = raw_path
             .split_once('?')
             .map_or(raw_path, |(p, _)| p)

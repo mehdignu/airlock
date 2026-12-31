@@ -210,4 +210,49 @@ proptest! {
         let p = format!("/{prefix}/{trick}/{suffix}");
         prop_assert!(validate_and_canonicalize_path(&p).is_err());
     }
+
+    /// S1 + S8: Plain HTTP (`plain_http = true`) MUST NEVER be allowed when any Ghost Credential
+    /// is present—even if the matched host rule explicitly sets `allow_http = true` and matches
+    /// the secret's `allowed_hosts`.
+    #[test]
+    fn prop_plain_http_never_allows_ghost_secrets_even_when_allow_http_enabled(
+        host in arb_host(),
+        method in arb_method(),
+        path in prop_oneof![Just("/v1/messages"), Just("/repos/my-org/app"), Just("/index.html")],
+        secret_name in prop_oneof![Just("ANTHROPIC_API_KEY"), Just("GITHUB_TOKEN")],
+    ) {
+        let mut policy = sample_policy();
+        for rule in policy
+            .rules
+            .trusted_infra
+            .iter_mut()
+            .chain(policy.rules.private_sources.iter_mut())
+            .chain(policy.rules.package_registries.iter_mut())
+            .chain(policy.rules.untrusted_sources.iter_mut())
+        {
+            rule.allow_http = true;
+        }
+        let sess = AgentSession::new(
+            "al_sess_http".into(),
+            "task_http".into(),
+            "owner".into(),
+            "agent".into(),
+            &policy,
+            1_700_000_000_000,
+        );
+        let req = RequestMetadata {
+            method,
+            host,
+            path,
+            plain_http: true,
+            present_ghost_secrets: vec![secret_name.into()],
+            ..Default::default()
+        };
+        let out = evaluate(&sess, &policy, &req);
+        prop_assert!(
+            !matches!(out.decision, AuthDecision::Allow { .. }),
+            "plain HTTP with ghost secret was unexpectedly allowed for {method} {host}{path}: {:?}",
+            out.decision
+        );
+    }
 }

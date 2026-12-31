@@ -6,7 +6,7 @@ Contributions are welcome! Because Airlock is a security boundary, every pull re
 
 Requirements:
 - Rust `1.85+` (Edition 2024) with `rustfmt` and `clippy`
-- On Linux: kernel `>= 5.13` (Landlock LSM) with unprivileged user namespaces enabled (`sysctl kernel.unprivileged_userns_clone=1`; on Ubuntu 24.04+, `kernel.apparmor_restrict_unprivileged_userns=0` for local E2E tests)
+- On Linux: kernel `>= 6.2` (Landlock LSM ABI v3+; older `5.13–6.1` kernels require `--allow-degraded-sandbox`) with unprivileged user namespaces enabled (`sysctl kernel.unprivileged_userns_clone=1`; on Ubuntu 24.04+, `kernel.apparmor_restrict_unprivileged_userns=0` for local E2E tests)
 - Optional verification tools: `cargo-mutants`, `cargo-deny`, `cargo-audit`
 
 ## Running Verification Locally
