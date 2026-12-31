@@ -15,6 +15,7 @@ airlock run [OPTIONS] -- <COMMAND> [ARGS...]
 | `--json` | Emit newline-delimited JSON audit events to stderr (keeps agent stdout clean). |
 | `--no-sandbox` | Disable OS namespace/Seatbelt sandbox while keeping local MITM proxy, Ghost Credentials, taint tracking, and budgets active. |
 | `--allow-degraded-sandbox` | Warn and continue instead of failing closed if the host kernel lacks Landlock LSM or private mount support. |
+| `--agent-state-dir <PATH>` | Optional persistent directory for sandboxed agent conversation history & settings (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `XDG_STATE_HOME`, `XDG_DATA_HOME`), overriding `filesystem.agent_state_dir`. |
 | `--allow-connect-port <PORT>` | Allow an additional HTTPS `CONNECT` port beyond default `443` (repeatable). |
 | `--task-id <ID>` | Attach a task identifier to session audit metadata. |
 
@@ -73,10 +74,11 @@ Never write real secret values in `airlock.yaml`. Reference only the host enviro
 | Field | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `writable` | `string[]` | `["./"]` | Directories writable inside the sandbox (in addition to Airlock's ephemeral session temp dir). |
-| `isolate_tool_caches` | `bool` | `true` | Redirects `CARGO_HOME`, `NPM_CONFIG_CACHE`, `PIP_CACHE_DIR`, `TMPDIR`, `XDG_CACHE_HOME`, `XDG_STATE_HOME`, `XDG_DATA_HOME`, `CLAUDE_CONFIG_DIR`, and `CODEX_HOME` into the ephemeral session dir so agents write session state cleanly while host `~/.claude`/`~/.codex` stay read-only. |
+| `isolate_tool_caches` | `bool` | `true` | Redirects `CARGO_HOME`, `NPM_CONFIG_CACHE`, `PIP_CACHE_DIR`, `TMPDIR`, `XDG_CACHE_HOME`, `XDG_STATE_HOME`, `XDG_DATA_HOME`, `CLAUDE_CONFIG_DIR`, and `CODEX_HOME` into the ephemeral session dir (or `agent_state_dir` for agent state) so agents write state cleanly while host `~/.claude`/`~/.codex` stay read-only. |
+| `agent_state_dir` | `string?` | `null` | Optional persistent directory per project (e.g. `~/.local/share/airlock/my-repo`) so agent conversation history & sandbox-only settings survive across sessions. Must live outside the workspace and separate from host `~/.claude`/`~/.codex`. |
 | `allow_unix_sockets` | `bool` | `false` | When `false` (default), Linux `seccomp-bpf` blocks `socket(AF_UNIX, ...)` (anonymous `socketpair` remains allowed) so host Unix sockets in `$HOME` (1Password, Docker Desktop) or `/run` cannot be reached. Set `true` only if an in-sandbox workload needs local Unix sockets. |
-| `deny_write` | `string[]` | `.git/config`, `.git/hooks`, `.gitmodules`, `airlock.yaml`, `.envrc`, `.mcp.json`, `.vscode/tasks.json`, `.claude/settings.json` | Paths protected read-only (or masked) even inside the workspace, with parent directories anchored against rename bypasses and symlink-safe post-run quarantine (including newly created nested `.git` repos). |
-| `deny_read` | `string[]` | `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `~/.netrc`, `~/.config/gh` | Host credential stores masked unreadable inside the sandbox. |
+| `deny_write` | `string[]` | `.git/config`, `.git/hooks`, `.gitmodules`, `airlock.yaml`, `.envrc`, `.mcp.json`, `.vscode/tasks.json`, `.claude/settings.json` | Paths protected read-only (or masked) even inside the workspace, with parent directories anchored against rename bypasses and symlink-safe, `chmod`-resilient post-run quarantine (including newly created nested `.git` repos). |
+| `deny_read` | `string[]` | `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `~/.netrc`, `~/.config/gh`, `~/.claude/.credentials.json`, `~/.codex/auth.json`, `~/.npmrc`, `~/.git-credentials`, `~/.docker/config.json`, `~/.pypirc`, `~/.cargo/credentials.toml`, `~/.cargo/credentials` | Host credential stores and saved logins masked unreadable inside the sandbox. |
 
 ### `rules`
 All host rules support `host`, optional `path_prefix`, optional `path_suffix` (segment-boundary suffix match such as `/git-upload-pack` for HTTPS `git fetch`), `methods`, `require_secret`, `allow_private_ip`, `allow_loopback`, and `taints_as` (`NONE`, `PRIVATE`, `UNTRUSTED`, `BOTH`).

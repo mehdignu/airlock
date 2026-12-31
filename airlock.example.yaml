@@ -30,6 +30,9 @@ secrets:
 filesystem:
   writable: ["./"]
   isolate_tool_caches: true
+  # Optional persistent directory for sandboxed agent conversation history & settings
+  # (e.g. "~/.local/share/airlock/my-project"). Leave null/omitted for ephemeral sessions.
+  agent_state_dir: null
   allow_unix_sockets: false   # Seccomp blocks socket(AF_UNIX) by default (socketpair stays allowed)
   deny_write:
     - ".git/config"
@@ -47,6 +50,14 @@ filesystem:
     - "~/.kube"
     - "~/.netrc"
     - "~/.config/gh"
+    - "~/.claude/.credentials.json"
+    - "~/.codex/auth.json"
+    - "~/.npmrc"
+    - "~/.git-credentials"
+    - "~/.docker/config.json"
+    - "~/.pypirc"
+    - "~/.cargo/credentials.toml"
+    - "~/.cargo/credentials"
 
 rules:
   trusted_infra:

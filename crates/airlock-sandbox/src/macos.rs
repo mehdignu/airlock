@@ -63,6 +63,12 @@ pub fn generate_seatbelt_profile(
         "(allow file-write* (subpath \"{}\"))\n",
         escape_sb(&spec.session_tmp_dir.to_string_lossy())
     ));
+    if let Some(state_dir) = &spec.agent_state_dir {
+        sb.push_str(&format!(
+            "(allow file-write* (subpath \"{}\"))\n",
+            escape_sb(&state_dir.to_string_lossy())
+        ));
+    }
     for w in &spec.filesystem.writable {
         let resolved = resolve_against_workspace(w, &spec.workspace_dir, home);
         if resolved != spec.workspace_dir && resolved != spec.session_tmp_dir {
@@ -196,6 +202,7 @@ mod tests {
             inject_env: vec![],
             strip_env_keys: vec![],
             env_passthrough: vec![],
+            agent_state_dir: None,
             allow_degraded_sandbox: false,
         };
         let profile = generate_seatbelt_profile(49152, &spec, Some("/Users/dev"));

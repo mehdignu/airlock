@@ -20,12 +20,12 @@ use airlock_proxy::serve_stream;
 use airlock_proxy::{
     EphemeralCa, KillReason, ProxyConfig, ProxyState, StderrAuditSink, start_tcp_proxy,
 };
-use airlock_sandbox::{SandboxSpec, build_child_env, generate_seatbelt_profile};
+use airlock_sandbox::{SandboxSpec, build_child_env, expand_tilde, generate_seatbelt_profile};
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::control::{send_kill_command, start_control_socket};
-use crate::persistence::PersistenceSnapshot;
+use crate::persistence::{PersistenceSnapshot, QuarantineOutcome};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -67,6 +67,13 @@ enum Commands {
         /// private `/tmp` mount) is unsupported on this kernel instead of failing closed.
         #[arg(long)]
         allow_degraded_sandbox: bool,
+
+        /// Optional persistent host directory for sandboxed agent runtime state
+        /// (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `XDG_STATE_HOME`, `XDG_DATA_HOME`) so
+        /// conversation history & sandbox settings survive across sessions (overrides
+        /// `filesystem.agent_state_dir`).
+        #[arg(long)]
+        agent_state_dir: Option<PathBuf>,
 
         /// Additional TCP ports permitted for HTTPS CONNECT (default: 443).
         #[arg(long = "allow-connect-port")]
@@ -170,6 +177,7 @@ fn main() -> ExitCode {
                 json,
                 no_sandbox,
                 allow_degraded_sandbox,
+                agent_state_dir,
                 allow_connect_ports,
                 task_id,
                 cmd,
@@ -181,6 +189,7 @@ fn main() -> ExitCode {
                     json,
                     no_sandbox,
                     allow_degraded_sandbox,
+                    agent_state_dir,
                     allow_connect_ports,
                     task_id,
                     cmd,
@@ -237,6 +246,7 @@ async fn run_agent(
     json: bool,
     no_sandbox: bool,
     allow_degraded_sandbox: bool,
+    cli_agent_state_dir: Option<PathBuf>,
     allow_connect_ports: Vec<u16>,
     task_id: String,
     cmd: Vec<String>,
@@ -371,6 +381,20 @@ async fn run_agent(
         .ok()
         .and_then(|p| fs::canonicalize(&p).ok().or(Some(p)))
         .unwrap_or_else(|| PathBuf::from("."));
+
+    // Optional persistent sandbox-only agent state dir (`--agent-state-dir` or `filesystem.agent_state_dir`).
+    let resolved_agent_state_dir = match prepare_agent_state_dir(
+        cli_agent_state_dir.as_deref(),
+        policy.filesystem.agent_state_dir.as_deref(),
+        &workspace_dir,
+    ) {
+        Ok(dir) => dir,
+        Err(e) => {
+            eprintln!("[airlock] invalid agent_state_dir: {e}");
+            return 126;
+        }
+    };
+
     let persistence_before =
         PersistenceSnapshot::capture(&workspace_dir, &policy.filesystem.deny_write);
 
@@ -384,6 +408,7 @@ async fn run_agent(
         inject_env,
         strip_env_keys,
         env_passthrough: policy.env.passthrough.clone(),
+        agent_state_dir: resolved_agent_state_dir,
         allow_degraded_sandbox,
     };
 
@@ -407,17 +432,27 @@ async fn run_agent(
     //    git history is lost.
     let quarantine_report = persistence_before.quarantine_created_deny_write(&session_id);
     for item in &quarantine_report.quarantined {
-        match &item.quarantined_to {
-            Some(dest) => eprintln!(
+        match &item.outcome {
+            QuarantineOutcome::Quarantined(dest) => eprintln!(
                 "[airlock] SECURITY VIOLATION: sandboxed agent created protected path '{}'; quarantined to '{}' before exiting (no files deleted).",
                 item.original.display(),
                 dest.display()
             ),
-            None => eprintln!(
+            QuarantineOutcome::SymlinkUnlinked => eprintln!(
                 "[airlock] SECURITY VIOLATION: sandboxed agent planted protected symlink '{}'; unlinked before exiting.",
                 item.original.display()
             ),
+            QuarantineOutcome::StillPresent(err) => eprintln!(
+                "[airlock] CRITICAL SECURITY VIOLATION: FAILED TO QUARANTINE '{}' ({err}); PATH IS STILL ACTIVE IN WORKSPACE — DO NOT RUN UNSANDBOXED TOOLS HERE UNTIL REMOVED!",
+                item.original.display()
+            ),
         }
+    }
+    for (dir, err) in &quarantine_report.unreadable_paths {
+        eprintln!(
+            "[airlock] CRITICAL SECURITY VIOLATION: workspace path '{}' could not be scanned/inspected ({err}); review manually before running unsandboxed git or build tools.",
+            dir.display()
+        );
     }
     if quarantine_report.post_scan_flood_detected {
         eprintln!(
@@ -628,6 +663,63 @@ fn map_child_exit_status(status: std::process::ExitStatus, kill_reason: KillReas
     let raw = status.code().unwrap_or(1);
     // Avoid confusing child exit codes with reserved Airlock security kill/violation codes 190..=194 (SPEC Section 4).
     if (190..=194).contains(&raw) { 1 } else { raw }
+}
+
+fn prepare_agent_state_dir(
+    cli_override: Option<&Path>,
+    policy_setting: Option<&str>,
+    workspace_dir: &Path,
+) -> Result<Option<PathBuf>> {
+    let home = std::env::var("HOME").ok();
+    let raw_path = if let Some(p) = cli_override {
+        expand_tilde(&p.to_string_lossy(), home.as_deref())
+    } else if let Some(s) = policy_setting {
+        expand_tilde(s, home.as_deref())
+    } else {
+        return Ok(None);
+    };
+
+    let candidate = if raw_path.is_absolute() {
+        raw_path
+    } else {
+        workspace_dir.join(raw_path)
+    };
+
+    // Refuse obviously dangerous locations before creating anything.
+    if let Some(h) = home.as_deref() {
+        let home_canon = fs::canonicalize(h).unwrap_or_else(|_| PathBuf::from(h));
+        for forbidden in [
+            home_canon.clone(),
+            home_canon.join(".claude"),
+            home_canon.join(".codex"),
+            home_canon.join(".ssh"),
+            home_canon.join(".aws"),
+        ] {
+            if candidate == forbidden
+                || candidate.starts_with(&forbidden) && forbidden != home_canon
+            {
+                anyhow::bail!(
+                    "'{}' overlaps protected host directory '{}'; use a dedicated directory such as ~/.local/share/airlock/<project>",
+                    candidate.display(),
+                    forbidden.display()
+                );
+            }
+        }
+    }
+
+    fs::create_dir_all(&candidate)
+        .with_context(|| format!("creating agent_state_dir '{}'", candidate.display()))?;
+    let _ = fs::set_permissions(&candidate, fs::Permissions::from_mode(0o700));
+    let canon = fs::canonicalize(&candidate).unwrap_or(candidate);
+
+    if canon == Path::new("/") || canon == workspace_dir || canon.starts_with(workspace_dir) {
+        anyhow::bail!(
+            "'{}' must live outside the workspace directory and not be '/'",
+            canon.display()
+        );
+    }
+
+    Ok(Some(canon))
 }
 
 fn load_policy(policy_path: Option<&Path>, preset: Option<AgentPreset>) -> Result<PolicyConfig> {

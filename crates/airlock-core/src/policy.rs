@@ -145,6 +145,12 @@ pub struct FilesystemConfig {
     pub writable: Vec<String>,
     #[serde(default = "default_true")]
     pub isolate_tool_caches: bool,
+    /// Optional persistent directory for sandboxed agent runtime state (`CLAUDE_CONFIG_DIR`,
+    /// `CODEX_HOME`, `XDG_STATE_HOME`, `XDG_DATA_HOME`) so conversation history and
+    /// sandbox-specific settings survive across sessions (e.g. `~/.local/share/airlock/my-repo`).
+    /// When omitted (`None`), agent state is ephemeral and wiped on exit.
+    #[serde(default)]
+    pub agent_state_dir: Option<String>,
     /// When false (default), Linux seccomp blocks `socket(AF_UNIX, ...)` (while keeping
     /// anonymous `socketpair` allowed) so host Unix sockets anywhere in `$HOME` or `/run`
     /// (e.g. 1Password, Docker Desktop) cannot be reached. Set true only if an in-sandbox
@@ -182,6 +188,14 @@ fn default_deny_read() -> Vec<String> {
         "~/.kube".to_string(),
         "~/.netrc".to_string(),
         "~/.config/gh".to_string(),
+        "~/.claude/.credentials.json".to_string(),
+        "~/.codex/auth.json".to_string(),
+        "~/.npmrc".to_string(),
+        "~/.git-credentials".to_string(),
+        "~/.docker/config.json".to_string(),
+        "~/.pypirc".to_string(),
+        "~/.cargo/credentials.toml".to_string(),
+        "~/.cargo/credentials".to_string(),
     ]
 }
 
@@ -190,6 +204,7 @@ impl Default for FilesystemConfig {
         Self {
             writable: default_writable(),
             isolate_tool_caches: true,
+            agent_state_dir: None,
             allow_unix_sockets: false,
             deny_write: default_deny_write(),
             deny_read: default_deny_read(),
@@ -539,6 +554,19 @@ impl PolicyConfig {
             return Err(PolicyError::Invalid(
                 "budget.max_requests must be > 0".into(),
             ));
+        }
+        if let Some(dir) = &self.filesystem.agent_state_dir {
+            let trimmed = dir.trim().trim_end_matches('/');
+            if trimmed.is_empty()
+                || matches!(
+                    trimmed,
+                    "/" | "~" | "." | "~/.claude" | "~/.codex" | "~/.ssh" | "~/.aws"
+                )
+            {
+                return Err(PolicyError::Invalid(format!(
+                    "filesystem.agent_state_dir '{dir}' must point to a dedicated isolated directory (not home, workspace root, or ~/.claude/~/.codex)"
+                )));
+            }
         }
         for (name, secret) in &self.secrets {
             if name.trim().is_empty() || secret.source_env.trim().is_empty() {

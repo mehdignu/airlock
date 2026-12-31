@@ -479,6 +479,10 @@ fn setup_mount_namespace(spec: &SandboxSpec) -> Result<(), LinuxSandboxError> {
                     || spec.session_tmp_dir.starts_with(&c)
                     || c == spec.workspace_dir
                     || spec.workspace_dir.starts_with(&c)
+                    || spec
+                        .agent_state_dir
+                        .as_ref()
+                        .is_some_and(|d| c == *d || d.starts_with(&c))
                 {
                     continue;
                 }
@@ -615,8 +619,15 @@ fn collect_existing_git_protections(
             truncated = true;
             break;
         }
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
+        let entries = match fs::read_dir(&dir) {
+            Ok(e) => e,
+            Err(e) => {
+                eprintln!(
+                    "[airlock-sandbox] warning: unable to scan '{}' for nested .git repos ({e}); nested repos inside may not be mount-protected.",
+                    dir.display()
+                );
+                continue;
+            }
         };
         for entry in entries.flatten() {
             let name = entry.file_name();
@@ -694,8 +705,15 @@ fn collect_git_modules_protections(
             *truncated = true;
             return;
         }
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
+        let entries = match fs::read_dir(&dir) {
+            Ok(e) => e,
+            Err(e) => {
+                eprintln!(
+                    "[airlock-sandbox] warning: unable to scan '{}' for nested .git repos ({e}); nested repos inside may not be mount-protected.",
+                    dir.display()
+                );
+                continue;
+            }
         };
         for entry in entries.flatten() {
             let name = entry.file_name();
@@ -763,6 +781,16 @@ fn mount_private_tmp(spec: &SandboxSpec) -> Result<(), LinuxSandboxError> {
         && !rel.as_os_str().is_empty()
     {
         preserved_tmp_dirs.push(spec.workspace_dir.clone());
+    }
+    if let Some(state_dir) = &spec.agent_state_dir
+        && let Ok(rel) = state_dir.strip_prefix("/tmp")
+        && !rel.as_os_str().is_empty()
+        && !preserved_tmp_dirs
+            .iter()
+            .any(|existing| state_dir.starts_with(existing))
+        && state_dir.is_dir()
+    {
+        preserved_tmp_dirs.push(state_dir.clone());
     }
     for w in &spec.filesystem.writable {
         let resolved = resolve_sandbox_path(w, &spec.workspace_dir, home.as_deref());
@@ -1046,8 +1074,11 @@ fn apply_landlock(spec: &SandboxSpec) -> Result<(), LinuxSandboxError> {
         .add_rule(PathBeneath::new(root_fd, AccessFs::from_read(abi)))
         .map_err(|e| LinuxSandboxError::Setup(format!("landlock root read rule: {e}")))?;
 
-    // Required writable roots (workspace & ephemeral session temp dir).
-    let required_writable = [&spec.workspace_dir, &spec.session_tmp_dir];
+    // Required writable roots (workspace, ephemeral session temp dir, and optional persistent agent state dir).
+    let mut required_writable: Vec<&PathBuf> = vec![&spec.workspace_dir, &spec.session_tmp_dir];
+    if let Some(state_dir) = &spec.agent_state_dir {
+        required_writable.push(state_dir);
+    }
     for path in required_writable {
         let fd = PathFd::new(path).map_err(|e| {
             LinuxSandboxError::Setup(format!("landlock open '{}': {e}", path.display()))

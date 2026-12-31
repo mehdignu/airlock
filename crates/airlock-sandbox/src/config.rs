@@ -103,6 +103,11 @@ pub struct SandboxSpec {
     /// Additional host env var names explicitly permitted into the child (`policy.env.passthrough`).
     #[serde(default)]
     pub env_passthrough: Vec<String>,
+    /// Optional persistent directory for sandboxed agent runtime state (`CLAUDE_CONFIG_DIR`,
+    /// `CODEX_HOME`, `XDG_STATE_HOME`, `XDG_DATA_HOME`). When `None`, agent state is placed
+    /// inside `session_tmp_dir` and wiped on exit.
+    #[serde(default)]
+    pub agent_state_dir: Option<PathBuf>,
     /// If true, warn and continue when an OS sandbox hardening step (e.g. Landlock or a mount)
     /// is unsupported by the host kernel. Default is false (fail closed).
     #[serde(default)]
@@ -185,7 +190,11 @@ pub fn build_child_env(
         let cargo_home = cache.join("cargo");
         let npm_cache = cache.join("npm");
         let pip_cache = cache.join("pip");
-        let agent_state = spec.session_tmp_dir.join("agent-state");
+        let ephemeral_agent_state = spec.session_tmp_dir.join("agent-state");
+        let agent_state = spec
+            .agent_state_dir
+            .as_deref()
+            .unwrap_or(&ephemeral_agent_state);
         let claude_dir = agent_state.join("claude");
         let codex_dir = agent_state.join("codex");
         let xdg_state = agent_state.join("xdg-state");
@@ -281,6 +290,7 @@ mod tests {
                 "SSH_AUTH_SOCK".into(),
                 "REAL_ANTHROPIC_API_KEY".into(),
             ],
+            agent_state_dir: None,
             allow_degraded_sandbox: false,
         };
 
