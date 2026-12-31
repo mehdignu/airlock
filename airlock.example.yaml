@@ -30,6 +30,7 @@ secrets:
 filesystem:
   writable: ["./"]
   isolate_tool_caches: true
+  allow_unix_sockets: false   # Seccomp blocks socket(AF_UNIX) by default (socketpair stays allowed)
   deny_write:
     - ".git/config"
     - ".git/hooks"

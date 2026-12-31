@@ -64,14 +64,15 @@ Every change to `airlock-core`, `airlock-proxy`, `airlock-sandbox`, or `airlock-
 - Streaming request egress bytes MUST be accounted and enforced **per chunk** as bytes arrive, aborting the upstream stream immediately if the cap is exceeded.
 
 ### S11 — Filesystem, Cache & Host-IPC Confinement
-- On Linux (Landlock LSM ABI v6 + `CLONE_NEWNS` + `CLONE_NEWIPC` + minimal `seccomp-bpf`) and macOS (Seatbelt):
-  - Sandbox hardening **fails closed** by default if critical mount isolation or Landlock enforcement (`RulesetStatus::NotEnforced`) cannot be applied, unless the user explicitly passes `--allow-degraded-sandbox` or `--no-sandbox`.
+- On Linux (Landlock LSM + `CLONE_NEWNS` + `CLONE_NEWIPC` + `seccomp-bpf`) and macOS (Seatbelt):
+  - Sandbox hardening **fails closed** by default if critical mount isolation or Landlock ABI v3+ enforcement (`WriteFile` + `Refer` + `Truncate`) cannot be applied, unless the user explicitly passes `--allow-degraded-sandbox` or `--no-sandbox`. When a kernel supports ABI v3+ but lacks newer ABI v5/v6 features (`RulesetStatus::PartiallyEnforced`), Airlock emits an explicit warning on stderr.
   - Writes are confined to the workspace directory and Airlock's isolated ephemeral session temp directory.
   - On Linux, host `/tmp`, `/dev/shm`, and `/var/tmp` are replaced with fresh private `tmpfs` mounts (preserving only `workspace_dir` if it resides under `/tmp`), eliminating access to host Unix sockets (`tmux`, X11, `ssh-agent`, VS Code IPC) alongside Landlock ABI v6 abstract-socket/signal scoping.
-  - Writes to `.git/config`, `.git/hooks`, `airlock.yaml`, `.envrc`, `.mcp.json`, `.vscode/tasks.json`, and `.claude/settings.json` are denied by default (kernel-blocked on macOS Seatbelt and for existing paths via read-only bind-mounts on Linux; on Linux, any previously non-existent `deny_write` path created during the session is atomically quarantined/removed before returning control to the user's shell, exiting with code `194`).
+  - On Linux, `seccomp-bpf` blocks terminal command-injection ioctls (`TIOCSTI` `0x5412`, `TIOCLINUX` `0x541C`, checked as 32-bit `Dword`) and blocks creating new `AF_UNIX` sockets by default (`filesystem.allow_unix_sockets: false`, while keeping anonymous `socketpair` allowed), preventing access to host Unix sockets anywhere in `$HOME` (e.g., 1Password, Docker Desktop) or `/run`.
+  - Writes to `.git/config`, `.git/hooks`, `airlock.yaml`, `.envrc`, `.mcp.json`, `.vscode/tasks.json`, and `.claude/settings.json` are denied by default. Existing parent directories (`.git`, `.vscode`, `.claude`) are anchored as self-bind-mounts on Linux (`EBUSY` on `rename()`) and denied `file-write-unlink` on macOS Seatbelt so the agent cannot bypass `.git/config` protection by renaming `.git` (while normal `git` writes inside `.git/` keep working). On Linux, any previously non-existent `deny_write` path created during the session is atomically quarantined/removed before exiting (`exit 194`), including on `SIGINT`, `SIGTERM`, `SIGHUP`, and `SIGQUIT`.
   - Reads of `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `~/.netrc`, and `~/.config/gh` are denied by default.
   - Tool caches (`CARGO_HOME`, `NPM_CONFIG_CACHE`, `PIP_CACHE_DIR`, `TMPDIR`, `XDG_CACHE_HOME`) are redirected into the ephemeral session temp directory so host caches cannot be poisoned.
-  - Host IPC sockets (`docker.sock`, `podman`, `containerd`, `/run/user/<uid>`, `systemd-resolved`, D-Bus, X11/Wayland, `$SSH_AUTH_SOCK`, `$TMUX`, macOS `mDNSResponder`, LaunchServices, AppleEvents, Pasteboard) are masked or blocked.
+  - Host IPC sockets (`docker.sock`, `podman`, `containerd`, `/run/user/<uid>`, `~/.1password`, `~/.docker/desktop`, `~/.colima`, `~/.orbstack`, `systemd-resolved`, D-Bus, X11/Wayland, `$SSH_AUTH_SOCK`, `$TMUX`, macOS `mDNSResponder`, LaunchServices, AppleEvents, Pasteboard) are masked or blocked.
 
 ### S12 — Control-Plane Privilege Separation & Policy Integrity (Milestone 4)
 - Remote control-plane tokens are role-separated (`enforcer` vs. `approver`); an `enforcer` token MUST NOT be permitted to approve `RequireApproval` decisions or reset session taint.
@@ -121,7 +122,9 @@ Every change to `airlock-core`, `airlock-proxy`, `airlock-sandbox`, or `airlock-
 | `1..=125` | Wrapped agent's own non-zero exit code (unless overridden by an Airlock security code below, mapped only when Airlock itself terminated the session). |
 | `126` | Policy parse/validation error or invalid CLI configuration. |
 | `127` | Target agent command not found or failed to spawn. |
+| `129` | Terminated by `SIGHUP` (terminal closed / hangup; cleanup & quarantine still run). |
 | `130` | Terminated by `SIGINT` (`Ctrl+C`). |
+| `131` | Terminated by `SIGQUIT`. |
 | `143` | Terminated by `SIGTERM` or explicit `airlock kill`. |
 | `190` | Terminated by Airlock: Ghost Credential leak detected (`S1`). |
 | `191` | Terminated by Airlock: Autonomy budget exceeded (`S4`). |

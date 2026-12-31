@@ -143,6 +143,12 @@ pub struct FilesystemConfig {
     pub writable: Vec<String>,
     #[serde(default = "default_true")]
     pub isolate_tool_caches: bool,
+    /// When false (default), Linux seccomp blocks `socket(AF_UNIX, ...)` (while keeping
+    /// anonymous `socketpair` allowed) so host Unix sockets anywhere in `$HOME` or `/run`
+    /// (e.g. 1Password, Docker Desktop) cannot be reached. Set true only if an in-sandbox
+    /// workload genuinely requires local Unix sockets.
+    #[serde(default)]
+    pub allow_unix_sockets: bool,
     #[serde(default = "default_deny_write")]
     pub deny_write: Vec<String>,
     #[serde(default = "default_deny_read")]
@@ -181,6 +187,7 @@ impl Default for FilesystemConfig {
         Self {
             writable: default_writable(),
             isolate_tool_caches: true,
+            allow_unix_sockets: false,
             deny_write: default_deny_write(),
             deny_read: default_deny_read(),
         }
@@ -453,10 +460,25 @@ impl PolicyConfig {
             }
         }
 
-        // When generating a blank starter template (`airlock init`), include read-only package
-        // registries in both `package_registries` and `on_lockdown.allow` so `npm`/`cargo`/`pip`
-        // installs work out of the box even with `initial_taint: PRIVATE_ONLY`.
+        // When generating a blank starter template (`airlock init`), include:
+        // - GitHub hosts in `private_sources` (matching the starter `GITHUB_TOKEN` secret)
+        //   plus read-only `GET`/`HEAD` in `on_lockdown.allow` (users can scope `path_prefix`
+        //   to their org, e.g. `/repos/my-org/`).
+        // - Read-only package registries in both `package_registries` and `on_lockdown.allow`
+        //   so `npm`/`cargo`/`pip` installs work out of the box even with `initial_taint: PRIVATE_ONLY`.
         if is_blank_template {
+            for gh_host in ["api.github.com", "github.com"] {
+                self.rules.private_sources.push(HostRule {
+                    host: gh_host.to_string(),
+                    taints_as: Some(TaintKind::Private),
+                    ..Default::default()
+                });
+                self.rules.on_lockdown.allow.push(HostRule {
+                    host: gh_host.to_string(),
+                    methods: vec!["GET".to_string(), "HEAD".to_string()],
+                    ..Default::default()
+                });
+            }
             for reg in [
                 "registry.npmjs.org",
                 "crates.io",
@@ -581,6 +603,25 @@ rules:
                 .silent_deny
                 .iter()
                 .any(|r| r.host == "statsig.anthropic.com")
+        );
+        assert!(
+            cfg.rules
+                .private_sources
+                .iter()
+                .any(|r| r.host == "api.github.com")
+        );
+        assert!(
+            cfg.rules
+                .private_sources
+                .iter()
+                .any(|r| r.host == "github.com")
+        );
+        assert!(
+            cfg.rules
+                .on_lockdown
+                .allow
+                .iter()
+                .any(|r| r.host == "api.github.com" && r.methods.iter().any(|m| m == "GET"))
         );
         assert!(
             cfg.rules

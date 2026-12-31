@@ -2,7 +2,8 @@
 //!
 //! Profile generation is compiled on all platforms so it can be unit-tested in Linux CI.
 
-use std::path::Path;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 
 use crate::config::{SandboxSpec, expand_tilde};
 
@@ -70,6 +71,29 @@ pub fn generate_seatbelt_profile(
                 escape_sb(&resolved.to_string_lossy())
             ));
         }
+    }
+
+    // Prevent renaming/removing parent directories of protected `deny_write` paths
+    // (e.g. `rename(".git", ".git.old")` bypass) while still allowing normal writes/unlinks
+    // inside `.git/` (`index.lock`, `HEAD`, objects) via exact `(literal ...)`.
+    let mut protected_parents: BTreeSet<PathBuf> = BTreeSet::new();
+    protected_parents.insert(spec.workspace_dir.join(".git"));
+    for denied in &spec.filesystem.deny_write {
+        let resolved = resolve_against_workspace(denied, &spec.workspace_dir, home);
+        let mut cursor = resolved.parent();
+        while let Some(parent) = cursor {
+            if parent == spec.workspace_dir || !parent.starts_with(&spec.workspace_dir) {
+                break;
+            }
+            protected_parents.insert(parent.to_path_buf());
+            cursor = parent.parent();
+        }
+    }
+    for parent in protected_parents {
+        sb.push_str(&format!(
+            "(deny file-write-unlink (literal \"{}\"))\n",
+            escape_sb(&parent.to_string_lossy())
+        ));
     }
 
     // Explicitly re-deny protected workspace config/persistence files (Seatbelt last-match wins).
@@ -152,6 +176,7 @@ mod tests {
         assert!(profile.contains("com.apple.mDNSResponder"));
         assert!(profile.contains("com.apple.lsd"));
         assert!(profile.contains("com.apple.coreservices.appleevents"));
+        assert!(profile.contains("(deny file-write-unlink (literal \"/Users/dev/my-repo/.git\"))"));
         assert!(profile.contains("/Users/dev/my-repo/.git/config"));
         assert!(profile.contains("/Users/dev/my-repo/.envrc"));
         assert!(profile.contains("/Users/dev/.ssh"));

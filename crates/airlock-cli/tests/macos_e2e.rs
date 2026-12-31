@@ -223,6 +223,18 @@ except PermissionError:
     git_blocked = True
 assert git_blocked, "Seatbelt MUST block writes to .git/config!"
 
+# 3b. Renaming `.git` to bypass `.git/config` protection MUST fail, while normal `.git/` writes succeed.
+import os
+git_rename_blocked = False
+try:
+    os.rename(".git", ".git.old")
+except PermissionError:
+    git_rename_blocked = True
+assert git_rename_blocked, "Seatbelt MUST block renaming .git!"
+idx_lock = pathlib.Path(".git/index.lock")
+idx_lock.write_text("lock")
+idx_lock.unlink()
+
 # 4. Creating previously non-existent `.envrc` and `.mcp.json` MUST fail at the kernel level!
 for forbidden in (".envrc", ".mcp.json"):
     blocked = False

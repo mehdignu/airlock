@@ -474,8 +474,8 @@ async fn run_linux_sandboxed(spec: &SandboxSpec, state: Arc<ProxyState>) -> i32 
         }
     });
 
-    // Wait for child completion, kill switch, or SIGINT/SIGTERM with bounded teardown (SPEC L2).
-    let (done_tx, mut done_rx) =
+    // Wait for child completion, kill switch, or SIGINT/SIGTERM/SIGHUP/SIGQUIT with bounded teardown (SPEC L2).
+    let (done_tx, done_rx) =
         tokio::sync::oneshot::channel::<std::io::Result<std::process::ExitStatus>>();
     let child_pid = handle.child.id();
 
@@ -484,44 +484,7 @@ async fn run_linux_sandboxed(spec: &SandboxSpec, state: Arc<ProxyState>) -> i32 
         let _ = done_tx.send(res);
     });
 
-    let mut sigterm =
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
-
-    let code = tokio::select! {
-        res = &mut done_rx => {
-            state.active_connections.revoke_all();
-            state.kill_token.cancel();
-            match res {
-                Ok(Ok(status)) => map_child_exit_status(status, state.kill_reason()),
-                _ => 127,
-            }
-        }
-        _ = state.kill_token.cancelled() => {
-            kill_pid_fast(child_pid);
-            let _ = tokio::time::timeout(Duration::from_millis(400), wait_task).await;
-            state.kill_reason().exit_code().unwrap_or(143)
-        }
-        _ = tokio::signal::ctrl_c() => {
-            state.trigger_kill(KillReason::ExplicitKill);
-            kill_pid_fast(child_pid);
-            let _ = tokio::time::timeout(Duration::from_millis(400), wait_task).await;
-            130
-        }
-        _ = async {
-            if let Some(ref mut s) = sigterm {
-                s.recv().await;
-            } else {
-                std::future::pending::<()>().await;
-            }
-        } => {
-            state.trigger_kill(KillReason::ExplicitKill);
-            kill_pid_fast(child_pid);
-            let _ = tokio::time::timeout(Duration::from_millis(400), wait_task).await;
-            143
-        }
-    };
-
-    code
+    await_child_or_signal(child_pid, wait_task, done_rx, state).await
 }
 
 async fn run_tcp_backed(
@@ -566,15 +529,34 @@ async fn run_tcp_backed(
     };
     let child_pid = child.id();
 
-    let (done_tx, mut done_rx) =
+    let (done_tx, done_rx) =
         tokio::sync::oneshot::channel::<std::io::Result<std::process::ExitStatus>>();
     let wait_task = tokio::task::spawn_blocking(move || {
         let res = child.wait();
         let _ = done_tx.send(res);
     });
 
+    await_child_or_signal(child_pid, wait_task, done_rx, state).await
+}
+
+async fn recv_signal_opt(sig: &mut Option<tokio::signal::unix::Signal>) {
+    if let Some(s) = sig.as_mut() {
+        s.recv().await;
+    } else {
+        std::future::pending::<()>().await;
+    }
+}
+
+async fn await_child_or_signal(
+    child_pid: u32,
+    wait_task: tokio::task::JoinHandle<()>,
+    mut done_rx: tokio::sync::oneshot::Receiver<std::io::Result<std::process::ExitStatus>>,
+    state: Arc<ProxyState>,
+) -> i32 {
     let mut sigterm =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+    let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
+    let mut sigquit = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::quit()).ok();
 
     tokio::select! {
         res = &mut done_rx => {
@@ -596,17 +578,23 @@ async fn run_tcp_backed(
             let _ = tokio::time::timeout(Duration::from_millis(400), wait_task).await;
             130
         }
-        _ = async {
-            if let Some(ref mut s) = sigterm {
-                s.recv().await;
-            } else {
-                std::future::pending::<()>().await;
-            }
-        } => {
+        _ = recv_signal_opt(&mut sigterm) => {
             state.trigger_kill(KillReason::ExplicitKill);
             kill_pid_fast(child_pid);
             let _ = tokio::time::timeout(Duration::from_millis(400), wait_task).await;
             143
+        }
+        _ = recv_signal_opt(&mut sighup) => {
+            state.trigger_kill(KillReason::ExplicitKill);
+            kill_pid_fast(child_pid);
+            let _ = tokio::time::timeout(Duration::from_millis(400), wait_task).await;
+            129
+        }
+        _ = recv_signal_opt(&mut sigquit) => {
+            state.trigger_kill(KillReason::ExplicitKill);
+            kill_pid_fast(child_pid);
+            let _ = tokio::time::timeout(Duration::from_millis(400), wait_task).await;
+            131
         }
     }
 }

@@ -23,8 +23,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
 use landlock::{
-    ABI, Access, AccessFs, PathBeneath, PathFd, Ruleset, RulesetAttr, RulesetCreatedAttr,
-    RulesetStatus, Scope,
+    ABI, Access, AccessFs, CompatLevel, Compatible, PathBeneath, PathFd, Ruleset, RulesetAttr,
+    RulesetCreatedAttr, RulesetStatus, Scope,
 };
 use nix::mount::{MntFlags, MsFlags, mount, umount2};
 use nix::sched::{CloneFlags, unshare};
@@ -35,7 +35,10 @@ use nix::sys::socket::{
 };
 use nix::sys::wait::{WaitStatus, waitpid};
 use nix::unistd::{ForkResult, Pid, fork, getgid, getuid};
-use seccompiler::{BpfProgram, SeccompAction, SeccompFilter, TargetArch};
+use seccompiler::{
+    BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter,
+    SeccompRule, TargetArch,
+};
 use thiserror::Error;
 
 use crate::config::{SandboxSpec, build_child_env, expand_tilde};
@@ -291,8 +294,8 @@ fn run_namespace_pid1(bridge_fd: RawFd, spec: &SandboxSpec) -> Result<i32, Linux
             // Apply Landlock LSM filesystem write confinement (SPEC S11).
             apply_landlock(spec)?;
 
-            // Apply minimal seccomp-bpf syscall filter (SPEC S6).
-            apply_seccomp()?;
+            // Apply seccomp-bpf syscall filter (blocks ptrace/mount/TIOCSTI/AF_UNIX, SPEC S6).
+            apply_seccomp(spec)?;
 
             // Build sanitized child environment and exec target agent.
             let child_env = build_child_env(spec, bridge_port, std::env::vars());
@@ -452,6 +455,18 @@ fn setup_mount_namespace(spec: &SandboxSpec) -> Result<(), LinuxSandboxError> {
     }
 
     let home = std::env::var("HOME").ok();
+    // Defense-in-depth: mask common home-directory host daemon/agent socket dirs even if
+    // a user opts into `filesystem.allow_unix_sockets: true`.
+    for home_socket_dir in [
+        "~/.1password",
+        "~/.docker/desktop",
+        "~/.colima",
+        "~/.orbstack",
+        "~/.rancher",
+        "~/.lima",
+    ] {
+        raw_mask_paths.push(expand_tilde(home_socket_dir, home.as_deref()));
+    }
     for entry in &spec.filesystem.deny_read {
         raw_mask_paths.push(expand_tilde(entry, home.as_deref()));
     }
@@ -501,9 +516,51 @@ fn setup_mount_namespace(spec: &SandboxSpec) -> Result<(), LinuxSandboxError> {
     }
 
     // 6. Protect existing sensitive workspace files (`deny_write`, SPEC S11):
-    //    bind-mount read-only (or mask `airlock.yaml` completely if present).
-    //    Non-existent `deny_write` paths cannot be bind-mounted on Linux and are enforced
-    //    via post-run quarantine + exit code 194 in `airlock-cli`.
+    //    First anchor existing parent directories (such as `.git`, `.vscode`, `.claude`)
+    //    by bind-mounting them onto themselves (read-write) so the agent CANNOT bypass
+    //    `.git/config` protection by renaming `.git` -> `.git.old` (`EBUSY` on mountpoints),
+    //    while normal `git` writes to `.git/index`, `.git/HEAD`, and `.git/objects` keep working.
+    //    Then bind-mount existing `deny_write` leaves read-only (or mask `airlock.yaml`).
+    //    Non-existent `deny_write` paths are enforced via post-run quarantine + exit code 194.
+    let mut anchor_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    let dot_git = spec.workspace_dir.join(".git");
+    if let Ok(meta) = fs::symlink_metadata(&dot_git) {
+        if meta.is_dir() {
+            anchor_dirs.insert(dot_git);
+        } else if meta.is_file()
+            && let Err(e) = make_path_readonly_bind(&dot_git)
+        {
+            // Git worktree `.git` pointer file (`gitdir: ...`) must be read-only & un-renamable.
+            fail_or_degrade(
+                spec.allow_degraded_sandbox,
+                &format!("protect gitdir file '{}'", dot_git.display()),
+                e,
+            )?;
+        }
+    }
+    for entry in &spec.filesystem.deny_write {
+        let target = resolve_sandbox_path(entry, &spec.workspace_dir, home.as_deref());
+        let mut cursor = target.parent();
+        while let Some(parent) = cursor {
+            if parent == spec.workspace_dir || !parent.starts_with(&spec.workspace_dir) {
+                break;
+            }
+            if parent.is_dir() {
+                anchor_dirs.insert(parent.to_path_buf());
+            }
+            cursor = parent.parent();
+        }
+    }
+    for dir in anchor_dirs {
+        if let Err(e) = anchor_dir_against_rename(&dir) {
+            fail_or_degrade(
+                spec.allow_degraded_sandbox,
+                &format!("anchor parent directory '{}' against rename", dir.display()),
+                e,
+            )?;
+        }
+    }
+
     for entry in &spec.filesystem.deny_write {
         let target = resolve_sandbox_path(entry, &spec.workspace_dir, home.as_deref());
         if !target.exists() {
@@ -523,6 +580,20 @@ fn setup_mount_namespace(spec: &SandboxSpec) -> Result<(), LinuxSandboxError> {
         }
     }
 
+    Ok(())
+}
+
+/// Bind-mounts a workspace subdirectory (such as `.git`) onto itself (read-write) so it becomes
+/// a mountpoint. Linux rejects `rename()` and `rmdir()` on mountpoints with `EBUSY`, blocking
+/// `.git` directory-swap bypasses while preserving normal `git` operations inside `.git/`.
+fn anchor_dir_against_rename(dir: &Path) -> Result<(), LinuxSandboxError> {
+    mount(
+        Some(dir),
+        dir,
+        None::<&str>,
+        MsFlags::MS_BIND | MsFlags::MS_REC,
+        None::<&str>,
+    )?;
     Ok(())
 }
 
@@ -797,14 +868,28 @@ fn spawn_bidirectional_splice(tcp: TcpStream, unix: StdUnixStream, active: Arc<A
     });
 }
 
-/// Applies Landlock LSM rules (ABI v6 with filesystem write confinement + abstract Unix socket
-/// and signal scoping) restricting writes strictly to `workspace_dir` + `session_tmp_dir` +
-/// `/dev/{null,zero,tty,pts}` while permitting read-only access to `/` (sensitive paths are
-/// already masked inside our mount namespace). Fails closed if the kernel does not enforce
-/// Landlock unless `--allow-degraded-sandbox` is set (SPEC S11).
+/// Applies Landlock LSM rules:
+/// - Hard-requires at least **ABI v3** (`WriteFile` + `Refer` + `Truncate`) by default so older
+///   kernels (< Linux 6.2) cannot silently drop truncate/refer restrictions unless
+///   `--allow-degraded-sandbox` is passed.
+/// - Opportunistically enables up to **ABI v6** (`IoctlDev` + `AbstractUnixSocket`/`Signal`
+///   scoping) and emits an explicit stderr warning if the running kernel only supports
+///   `PartiallyEnforced` (e.g. ABI v3–v5).
 fn apply_landlock(spec: &SandboxSpec) -> Result<(), LinuxSandboxError> {
     let abi = ABI::V6;
-    let mut ruleset = Ruleset::default()
+    let mut builder = Ruleset::default();
+    if !spec.allow_degraded_sandbox {
+        builder = builder
+            .set_compatibility(CompatLevel::HardRequirement)
+            .handle_access(AccessFs::from_all(ABI::V3))
+            .map_err(|e| {
+                LinuxSandboxError::Setup(format!(
+                    "Landlock ABI v3 (write + refer + truncate) required by default: {e} (upgrade to Linux 6.2+ or pass --allow-degraded-sandbox / --no-sandbox)"
+                ))
+            })?
+            .set_compatibility(CompatLevel::BestEffort);
+    }
+    let mut ruleset = builder
         .handle_access(AccessFs::from_all(abi))
         .map_err(|e| LinuxSandboxError::Setup(format!("landlock ruleset init: {e}")))?
         .scope(Scope::from_all(abi))
@@ -867,19 +952,40 @@ fn apply_landlock(spec: &SandboxSpec) -> Result<(), LinuxSandboxError> {
         .restrict_self()
         .map_err(|e| LinuxSandboxError::Setup(format!("landlock restrict_self: {e}")))?;
 
-    if matches!(status.ruleset, RulesetStatus::NotEnforced) {
-        fail_or_degrade(
-            spec.allow_degraded_sandbox,
-            "Landlock LSM kernel enforcement (CONFIG_SECURITY_LANDLOCK)",
-            "kernel returned RulesetStatus::NotEnforced",
-        )?;
+    match status.ruleset {
+        RulesetStatus::FullyEnforced => {}
+        RulesetStatus::PartiallyEnforced => {
+            if spec.allow_degraded_sandbox {
+                eprintln!(
+                    "[airlock-sandbox] WARNING: Landlock LSM is only partially enforced on this kernel (--allow-degraded-sandbox is set)."
+                );
+            } else {
+                eprintln!(
+                    "[airlock-sandbox] warning: Landlock partially enforced (ABI v3+ write/refer/truncate confinement active, but host kernel lacks ABI v6 IoctlDev/Scope; network/PID/Unix-socket isolation remains enforced via namespaces + seccomp)."
+                );
+            }
+        }
+        RulesetStatus::NotEnforced => {
+            fail_or_degrade(
+                spec.allow_degraded_sandbox,
+                "Landlock LSM kernel enforcement (CONFIG_SECURITY_LANDLOCK)",
+                "kernel returned RulesetStatus::NotEnforced",
+            )?;
+        }
     }
 
     Ok(())
 }
 
-/// Applies a minimal seccomp-bpf filter denying high-risk host/kernel introspection syscalls (SPEC S6).
-fn apply_seccomp() -> Result<(), LinuxSandboxError> {
+/// Applies a seccomp-bpf filter denying:
+/// - High-risk host/kernel introspection and mount/namespace escape syscalls
+/// - Terminal input injection ioctls (`TIOCSTI` `0x5412` and `TIOCLINUX` `0x541C`, checked as 32-bit `Dword`)
+/// - New `AF_UNIX` sockets (`socket(AF_UNIX, ...)`) unless `filesystem.allow_unix_sockets` is true
+///   (anonymous `socketpair` remains allowed so Node/Python/Rust/git/stdio MCP keep working while
+///   blocking host Unix sockets in `$HOME` such as 1Password or Docker Desktop) (SPEC S6, S11).
+fn apply_seccomp(spec: &SandboxSpec) -> Result<(), LinuxSandboxError> {
+    const TIOCLINUX_IOCTL: u64 = 0x541C;
+
     #[cfg(target_arch = "x86_64")]
     let (arch, blocked): (TargetArch, &[i64]) = (
         TargetArch::x86_64,
@@ -921,14 +1027,57 @@ fn apply_seccomp() -> Result<(), LinuxSandboxError> {
     );
 
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    return Ok(());
+    {
+        let _ = spec;
+        return Ok(());
+    }
 
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     {
-        let mut rules: BTreeMap<i64, Vec<seccompiler::SeccompRule>> = BTreeMap::new();
+        let mut rules: BTreeMap<i64, Vec<SeccompRule>> = BTreeMap::new();
         for &syscall in blocked {
             rules.insert(syscall, vec![]);
         }
+
+        // Block TIOCSTI (0x5412) and TIOCLINUX (0x541C) terminal command-injection ioctls.
+        // Match arg 1 (`cmd`) as Dword (low 32 bits) because Linux `ksys_ioctl` truncates `cmd`
+        // to `unsigned int`, preventing upper-32-bit padding bypasses.
+        #[allow(clippy::unnecessary_cast)]
+        let tiocsti_ioctl = libc::TIOCSTI as u64;
+        let tiocsti_rule = SeccompRule::new(vec![
+            SeccompCondition::new(1, SeccompCmpArgLen::Dword, SeccompCmpOp::Eq, tiocsti_ioctl)
+                .map_err(|e| LinuxSandboxError::Setup(format!("seccomp TIOCSTI cond: {e}")))?,
+        ])
+        .map_err(|e| LinuxSandboxError::Setup(format!("seccomp TIOCSTI rule: {e}")))?;
+        let tioclinux_rule = SeccompRule::new(vec![
+            SeccompCondition::new(
+                1,
+                SeccompCmpArgLen::Dword,
+                SeccompCmpOp::Eq,
+                TIOCLINUX_IOCTL,
+            )
+            .map_err(|e| LinuxSandboxError::Setup(format!("seccomp TIOCLINUX cond: {e}")))?,
+        ])
+        .map_err(|e| LinuxSandboxError::Setup(format!("seccomp TIOCLINUX rule: {e}")))?;
+        rules.insert(libc::SYS_ioctl, vec![tiocsti_rule, tioclinux_rule]);
+
+        // Block creating new `AF_UNIX` sockets by default so host Unix sockets anywhere on disk
+        // (e.g. `~/.1password/agent.sock`, `~/.docker/desktop/docker.sock`) are unreachable.
+        // `SYS_socketpair` is separate and stays allowed for in-process/child IPC.
+        if !spec.filesystem.allow_unix_sockets {
+            let af_unix_rule = SeccompRule::new(vec![
+                SeccompCondition::new(
+                    0,
+                    SeccompCmpArgLen::Dword,
+                    SeccompCmpOp::Eq,
+                    libc::AF_UNIX as u64,
+                )
+                .map_err(|e| LinuxSandboxError::Setup(format!("seccomp AF_UNIX cond: {e}")))?,
+            ])
+            .map_err(|e| LinuxSandboxError::Setup(format!("seccomp AF_UNIX rule: {e}")))?;
+            rules.insert(libc::SYS_socket, vec![af_unix_rule]);
+        }
+
         let filter = SeccompFilter::new(
             rules,
             SeccompAction::Allow,

@@ -951,4 +951,72 @@ mod tests {
             }
         ));
     }
+
+    #[test]
+    fn starter_preset_allows_github_before_lockdown_and_read_only_github_after_lockdown() {
+        let policy = PolicyConfig::default_for_preset(crate::AgentPreset::ClaudeCode);
+        let sess = new_session(&policy); // Starts PrivateOnly
+
+        // Before untrusted content: GitHub POST works and stays PrivateOnly.
+        let gh_post_ok = evaluate(
+            &sess,
+            &policy,
+            &RequestMetadata {
+                method: "POST",
+                host: "api.github.com",
+                path: "/repos/my-org/app/issues",
+                present_ghost_secrets: vec!["GITHUB_TOKEN".into()],
+                ..Default::default()
+            },
+        );
+        assert!(matches!(gh_post_ok.decision, AuthDecision::Allow { .. }));
+        assert_eq!(gh_post_ok.next_session.taint_state, TaintState::PrivateOnly);
+
+        // Package registry GET transitions to LockedDown and succeeds.
+        let npm = evaluate(
+            &gh_post_ok.next_session,
+            &policy,
+            &RequestMetadata {
+                method: "GET",
+                host: "registry.npmjs.org",
+                path: "/lodash",
+                ..Default::default()
+            },
+        );
+        assert!(matches!(npm.decision, AuthDecision::Allow { .. }));
+        assert_eq!(npm.next_session.taint_state, TaintState::LockedDown);
+
+        // After LockedDown: read-only GitHub GET still succeeds, but GitHub POST is denied.
+        let gh_get = evaluate(
+            &npm.next_session,
+            &policy,
+            &RequestMetadata {
+                method: "GET",
+                host: "api.github.com",
+                path: "/repos/my-org/app",
+                present_ghost_secrets: vec!["GITHUB_TOKEN".into()],
+                ..Default::default()
+            },
+        );
+        assert!(matches!(gh_get.decision, AuthDecision::Allow { .. }));
+
+        let gh_post_denied = evaluate(
+            &gh_get.next_session,
+            &policy,
+            &RequestMetadata {
+                method: "POST",
+                host: "api.github.com",
+                path: "/repos/my-org/app/issues",
+                present_ghost_secrets: vec!["GITHUB_TOKEN".into()],
+                ..Default::default()
+            },
+        );
+        assert!(matches!(
+            gh_post_denied.decision,
+            AuthDecision::Deny {
+                code: DenyCode::LockdownDenied,
+                ..
+            }
+        ));
+    }
 }
